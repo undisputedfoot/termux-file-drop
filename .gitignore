@@ -1,0 +1,5 @@
+# Shared files directory (prevent uploading user files to GitHub)
+shared/
+*.log
+__pycache__/
+.DS_Store

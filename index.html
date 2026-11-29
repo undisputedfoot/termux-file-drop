@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Termux Wi-Fi File Drop</title>
+    <style>
+        :root {
+            --bg-color: #0b1120;
+            --card-bg: #1e293b;
+            --border-color: #334155;
+            --text-main: #f8fafc;
+            --text-dim: #94a3b8;
+            --primary: #38bdf8;
+            --primary-hover: #0ea5e9;
+            --danger: #f43f5e;
+            --success: #10b981;
+            --radius: 12px;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        body { background: var(--bg-color); color: var(--text-main); min-height: 100vh; padding: 24px 16px; }
+        .container { max-width: 850px; margin: 0 auto; }
+
+        header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 24px;
+            padding-bottom: 16px;
+            border-bottom: 1px solid var(--border-color);
+            flex-wrap: wrap;
+            gap: 12px;
+        }
+        .header-title h1 { font-size: 1.4rem; display: flex; align-items: center; gap: 8px; font-weight: 700; }
+        .badge { background: #0284c7; color: #f0f9ff; font-size: 0.72rem; padding: 3px 8px; border-radius: 999px; font-weight: 600; }
+        .storage-pill { font-size: 0.85rem; color: var(--text-dim); background: var(--card-bg); padding: 6px 14px; border-radius: 999px; border: 1px solid var(--border-color); }
+
+        /* Upload Area */
+        .dropzone {
+            background: var(--card-bg);
+            border: 2px dashed #475569;
+            border-radius: var(--radius);
+            padding: 36px 20px;
+            text-align: center;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            margin-bottom: 24px;
+        }
+        .dropzone.dragover { border-color: var(--primary); background: #1e3a5f; }
+        .dropzone svg { width: 44px; height: 44px; fill: var(--primary); margin-bottom: 12px; }
+        .dropzone h2 { font-size: 1.15rem; margin-bottom: 6px; }
+        .dropzone p { color: var(--text-dim); font-size: 0.9rem; }
+        #fileInput { display: none; }
+
+        /* Progress Bar */
+        .progress-container {
+            display: none;
+            background: var(--card-bg);
+            border-radius: var(--radius);
+            padding: 16px;
+            margin-bottom: 24px;
+            border: 1px solid var(--border-color);
+        }
+        .progress-bar-bg { background: #334155; height: 10px; border-radius: 5px; overflow: hidden; margin-top: 8px; }
+        .progress-bar-fill { background: var(--primary); height: 100%; width: 0%; transition: width 0.1s ease; }
+        .progress-text { display: flex; justify-content: space-between; font-size: 0.85rem; color: var(--text-dim); }
+
+        /* Files Section */
+        .section-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 12px;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        .search-input {
+            background: var(--card-bg);
+            border: 1px solid var(--border-color);
+            color: var(--text-main);
+            padding: 8px 12px;
+            border-radius: 8px;
+            font-size: 0.9rem;
+            width: 220px;
+        }
+        .search-input:focus { outline: none; border-color: var(--primary); }
+
+        .file-list {
+            background: var(--card-bg);
+            border-radius: var(--radius);
+            border: 1px solid var(--border-color);
+            overflow: hidden;
+        }
+        .file-item {
+            display: flex;
+            align-items: center;
+            padding: 12px 16px;
+            border-bottom: 1px solid var(--border-color);
+            transition: background 0.15s;
+        }
+        .file-item:last-child { border-bottom: none; }
+        .file-item:hover { background: #24344d; }
+        .file-icon { font-size: 1.5rem; margin-right: 14px; min-width: 32px; text-align: center; }
+        .file-details { flex: 1; min-width: 0; }
+        .file-name {
+            font-size: 0.95rem;
+            font-weight: 500;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            color: var(--text-main);
+            text-decoration: none;
+            display: inline-block;
+            max-width: 90%;
+        }
+        .file-name:hover { color: var(--primary); text-decoration: underline; }
+        .file-meta { font-size: 0.75rem; color: var(--text-dim); margin-top: 2px; }
+
+        .actions { display: flex; gap: 8px; }
+        .btn {
+            background: #334155;
+            color: var(--text-main);
+            border: none;
+            padding: 6px 12px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 0.85rem;
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            transition: background 0.15s;
+        }
+        .btn:hover { background: #475569; }
+        .btn-primary { background: var(--primary); color: #0b1120; font-weight: 600; }
+        .btn-primary:hover { background: var(--primary-hover); }
+        .btn-danger { color: #fca5a5; }
+        .btn-danger:hover { background: rgba(244, 63, 94, 0.2); }
+
+        .empty-state {
+            padding: 40px;
+            text-align: center;
+            color: var(--text-dim);
+            font-size: 0.95rem;
+        }
+
+        .toast {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            background: #1e293b;
+            color: var(--text-main);
+            border: 1px solid var(--border-color);
+            padding: 10px 18px;
+            border-radius: 8px;
+            display: none;
+            font-size: 0.88rem;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+            z-index: 100;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <div class="header-title">
+                <h1>⚡ Termux Drop <span class="badge">Wi-Fi Share</span></h1>
+            </div>
+            <div class="storage-pill" id="storageInfo">
+                Free: Calculating...
+            </div>
+        </header>
+
+        <div class="dropzone" id="dropzone">
+            <svg viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
+            <h2>Drop files here to upload</h2>
+            <p>or tap to browse files from device</p>
+            <input type="file" id="fileInput" multiple>
+        </div>
+
+        <div class="progress-container" id="progressContainer">
+            <div class="progress-text">
+                <span id="progressFileName">Uploading...</span>
+                <span id="progressPercent">0%</span>
+            </div>
+            <div class="progress-bar-bg">
+                <div class="progress-bar-fill" id="progressBar"></div>
+            </div>
+        </div>
+
+        <div class="section-header">
+            <h3>Shared Files (<span id="fileCount">0</span>)</h3>
+            <input type="text" id="searchInput" class="search-input" placeholder="Search files...">
+        </div>
+
+        <div class="file-list" id="fileList">
+            <div class="empty-state">No files uploaded yet. Drag & drop files above!</div>
+        </div>
+    </div>
+
+    <div class="toast" id="toast"></div>
+
+    <script>
+        const dropzone = document.getElementById('dropzone');
+        const fileInput = document.getElementById('fileInput');
+        const progressContainer = document.getElementById('progressContainer');
+        const progressBar = document.getElementById('progressBar');
+        const progressFileName = document.getElementById('progressFileName');
+        const progressPercent = document.getElementById('progressPercent');
+        const fileList = document.getElementById('fileList');
+        const fileCount = document.getElementById('fileCount');
+        const searchInput = document.getElementById('searchInput');
+        const storageInfo = document.getElementById('storageInfo');
+        const toastEl = document.getElementById('toast');
+
+        let allFiles = [];
+
+        function showToast(msg) {
+            toastEl.textContent = msg;
+            toastEl.style.display = 'block';
+            setTimeout(() => { toastEl.style.display = 'none'; }, 3000);
+        }
+
+        dropzone.addEventListener('click', () => fileInput.click());
+        dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
+        dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+        dropzone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            dropzone.classList.remove('dragover');
+            if (e.dataTransfer.files.length > 0) {
+                handleUpload(e.dataTransfer.files);
+            }
+        });
+
+        fileInput.addEventListener('change', () => {
+            if (fileInput.files.length > 0) {
+                handleUpload(fileInput.files);
+            }
+        });
+
+        searchInput.addEventListener('input', (e) => {
+            const query = e.target.value.toLowerCase();
+            const filtered = allFiles.filter(f => f.name.toLowerCase().includes(query));
+            renderFiles(filtered);
+        });
+
+        function getFileIcon(name) {
+            const ext = name.split('.').pop().toLowerCase();
+            if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg'].includes(ext)) return '🖼️';
+            if (['mp4', 'mkv', 'webm', 'mov', 'avi'].includes(ext)) return '🎬';
+            if (['mp3', 'wav', 'ogg', 'm4a', 'flac'].includes(ext)) return '🎵';
+            if (['pdf'].includes(ext)) return '📕';
+            if (['zip', 'tar', 'gz', '7z', 'rar'].includes(ext)) return '📦';
+            if (['apk'].includes(ext)) return '📱';
+            if (['js', 'py', 'html', 'css', 'json', 'sh', 'c', 'cpp'].includes(ext)) return '💻';
+            if (['txt', 'md', 'doc', 'docx'].includes(ext)) return '📄';
+            return '📁';
+        }
+
+        async function fetchFiles() {
+            try {
+                const res = await fetch('/api/files');
+                const data = await res.json();
+                allFiles = data.files || [];
+                if (data.storage) {
+                    storageInfo.textContent = `Free: ${data.storage.free} / ${data.storage.total}`;
+                }
+                fileCount.textContent = allFiles.length;
+                renderFiles(allFiles);
+            } catch (err) {
+                console.error("Failed to load files", err);
+            }
+        }
+
+        function renderFiles(files) {
+            if (files.length === 0) {
+                fileList.innerHTML = '<div class="empty-state">No files uploaded yet. Drag & drop files above!</div>';
+                return;
+            }
+
+            fileList.innerHTML = files.map(file => `
+                <div class="file-item">
+                    <span class="file-icon">${getFileIcon(file.name)}</span>
+                    <div class="file-details">
+                        <a href="/download/${encodeURIComponent(file.name)}" class="file-name" title="${file.name}" download>${file.name}</a>
+                        <div class="file-meta">${file.size} • ${file.mtime}</div>
+                    </div>
+                    <div class="actions">
+                        <a href="/download/${encodeURIComponent(file.name)}" class="btn btn-primary" download>Download</a>
+                        <button class="btn btn-danger" onclick="deleteFile('${encodeURIComponent(file.name)}')">Delete</button>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        async function handleUpload(files) {
+            progressContainer.style.display = 'block';
+            for (let i = 0; i < files.length; i++) {
+                const file = files[i];
+                progressFileName.textContent = `Uploading (${i + 1}/${files.length}): ${file.name}`;
+                await uploadSingleFile(file);
+            }
+            progressContainer.style.display = 'none';
+            fileInput.value = '';
+            showToast('Files uploaded successfully!');
+            fetchFiles();
+        }
+
+        function uploadSingleFile(file) {
+            return new Promise((resolve, reject) => {
+                const xhr = new XMLHttpRequest();
+                const formData = new FormData();
+                formData.append('file', file, file.name);
+
+                xhr.upload.onprogress = (e) => {
+                    if (e.lengthComputable) {
+                        const percent = Math.round((e.loaded / e.total) * 100);
+                        progressBar.style.width = percent + '%';
+                        progressPercent.textContent = percent + '%';
+                    }
+                };
+
+                xhr.onload = () => {
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        resolve();
+                    } else {
+                        showToast('Upload failed for: ' + file.name);
+                        reject();
+                    }
+                };
+
+                xhr.onerror = () => {
+                    showToast('Upload network error: ' + file.name);
+                    reject();
+                };
+
+                xhr.open('POST', '/api/upload');
+                xhr.send(formData);
+            });
+        }
+
+        async function deleteFile(encodedName) {
+            const rawName = decodeURIComponent(encodedName);
+            try {
+                const res = await fetch(`/api/delete/${encodedName}`, { method: 'DELETE' });
+                if (res.ok) {
+                    showToast(`Deleted ${rawName}`);
+                    fetchFiles();
+                } else {
+                    showToast('Failed to delete file');
+                }
+            } catch (err) {
+                showToast('Error deleting file');
+            }
+        }
+
+        fetchFiles();
+    </script>
+</body>
+</html>
