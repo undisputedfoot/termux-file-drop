@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 
 WORKDIR /app
-COPY server.py index.html ./
+COPY server.py storage.py auth.py index.html styles.css app.js ./
 
 ENV PYTHONUNBUFFERED=1
 

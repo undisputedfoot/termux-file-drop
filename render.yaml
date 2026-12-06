@@ -3,12 +3,14 @@ services:
     name: termux-file-drop
     runtime: python
     plan: free
-    buildCommand: ""
+    buildCommand: python3 -m py_compile server.py storage.py auth.py
     startCommand: python3 server.py
     healthCheckPath: /health
     envVars:
       - key: ENABLE_TUNNEL
         value: "0"
+      - key: ALLOW_GUEST_SPACES
+        value: "1"
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_KEY

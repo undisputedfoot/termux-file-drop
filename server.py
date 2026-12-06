@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
 Termux & Cloud File Drop Server
-A zero-dependency file sharing server supporting:
-  1. Termux local Wi-Fi / Mobile Hotspot (offline)
-  2. Cloudflare Tunnel (remote access from Termux)
-  3. Free Cloud hosting (Render / Hugging Face Spaces) + optional Supabase Storage
+Supports offline Wi-Fi/Hotspot sharing, Cloudflare Tunnel, Render/HF Spaces,
+Supabase Storage, folders, previews, Range streaming, ZIP downloads,
+shareable links, and isolated Guest Spaces.
 """
 
 import os
@@ -13,16 +12,25 @@ import sys
 import json
 import shutil
 import socket
-import mimetypes
+import zipfile
+import tempfile
 import urllib.parse
-import urllib.request
-import urllib.error
 import subprocess
 import threading
 import atexit
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
-from datetime import datetime
+
+from storage import (
+    LocalStorage,
+    SupabaseStorage,
+    clean_rel_path,
+    join_rel,
+    format_size,
+)
+from auth import AccessManager
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 IS_CLOUD = any(
     os.environ.get(var)
@@ -31,18 +39,23 @@ IS_CLOUD = any(
 DEFAULT_PORT = "7860" if os.environ.get("SPACE_ID") else "8080"
 PORT = int(os.environ.get("PORT", DEFAULT_PORT))
 
-SHARED_DIR = os.environ.get(
-    "SHARED_DIR",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "shared"),
-)
+SHARED_DIR = os.environ.get("SHARED_DIR", os.path.join(BASE_DIR, "shared"))
 ENABLE_TUNNEL = os.environ.get(
     "ENABLE_TUNNEL", "0" if IS_CLOUD else "1"
 ).lower() not in ["0", "false", "no"]
 ACCESS_PIN = os.environ.get("ACCESS_PIN", "").strip()
+ALLOW_GUEST_SPACES = os.environ.get("ALLOW_GUEST_SPACES", "1").lower() not in ["0", "false", "no"]
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "").strip()
 SUPABASE_BUCKET = os.environ.get("SUPABASE_BUCKET", "files").strip()
+
+STORAGE = (
+    SupabaseStorage(SUPABASE_URL, SUPABASE_KEY, SUPABASE_BUCKET)
+    if (SUPABASE_URL and SUPABASE_KEY)
+    else LocalStorage(SHARED_DIR, is_cloud=IS_CLOUD)
+)
+AUTH = AccessManager(STORAGE, access_pin=ACCESS_PIN, allow_guest_spaces=ALLOW_GUEST_SPACES)
 
 tunnel_process = None
 
@@ -61,190 +74,6 @@ def cleanup_tunnel():
 
 
 atexit.register(cleanup_tunnel)
-
-
-def format_size(size_bytes):
-    """Format bytes to human readable string."""
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    if size_bytes < 1024 * 1024:
-        return f"{size_bytes / 1024:.1f} KB"
-    if size_bytes < 1024 * 1024 * 1024:
-        return f"{size_bytes / (1024 * 1024):.1f} MB"
-    return f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
-
-
-class LocalStorage:
-    """Store shared files on the local filesystem."""
-
-    def __init__(self, base_dir):
-        self.base_dir = base_dir
-        os.makedirs(self.base_dir, exist_ok=True)
-        self.mode_label = "Cloud Disk (Ephemeral)" if IS_CLOUD else "Local Storage"
-
-    def list_files(self):
-        files_info = []
-        entries = sorted(os.listdir(self.base_dir), key=lambda x: x.lower())
-        for entry in entries:
-            full_path = os.path.join(self.base_dir, entry)
-            if os.path.isfile(full_path):
-                stat = os.stat(full_path)
-                files_info.append({
-                    "name": entry,
-                    "size": format_size(stat.st_size),
-                    "bytes": stat.st_size,
-                    "mtime": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
-                })
-        return files_info
-
-    def get_stats(self):
-        try:
-            total, used, free = shutil.disk_usage(self.base_dir)
-            return {
-                "mode": self.mode_label,
-                "total": format_size(total),
-                "used": format_size(used),
-                "free": format_size(free),
-                "percent_used": round((used / total) * 100, 1),
-            }
-        except Exception:
-            return {"mode": self.mode_label, "total": "N/A", "used": "N/A", "free": "N/A", "percent_used": 0}
-
-    def save_file(self, filename, data):
-        save_path = os.path.join(self.base_dir, filename)
-        with open(save_path, "wb") as out:
-            out.write(data)
-
-    def delete_file(self, filename):
-        filepath = os.path.join(self.base_dir, filename)
-        if not os.path.isfile(filepath):
-            return False
-        os.remove(filepath)
-        return True
-
-    def open_download(self, filename):
-        filepath = os.path.join(self.base_dir, filename)
-        if not os.path.isfile(filepath):
-            return None, None
-        size = os.stat(filepath).st_size
-        return open(filepath, "rb"), size
-
-
-class SupabaseStorage:
-    """Persist shared files in a Supabase Storage bucket via REST API."""
-
-    def __init__(self, url, key, bucket):
-        self.url = url
-        self.key = key
-        self.bucket = bucket
-        self.mode_label = f"Supabase Cloud ({bucket})"
-
-    def _headers(self, extra=None):
-        headers = {"apikey": self.key}
-        # Legacy service_role keys are JWTs (start with 'eyJ') and require Bearer auth;
-        # new 'sb_secret_...' keys must only be passed in the 'apikey' header.
-        if self.key.count(".") == 2:
-            headers["Authorization"] = f"Bearer {self.key}"
-        if extra:
-            headers.update(extra)
-        return headers
-
-    def _object_url(self, filename):
-        encoded = urllib.parse.quote(filename, safe="")
-        return f"{self.url}/storage/v1/object/{self.bucket}/{encoded}"
-
-    def list_files(self):
-        endpoint = f"{self.url}/storage/v1/object/list/{self.bucket}"
-        payload = json.dumps({
-            "prefix": "",
-            "limit": 1000,
-            "sortBy": {"column": "name", "order": "asc"},
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            endpoint,
-            data=payload,
-            headers=self._headers({"Content-Type": "application/json"}),
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            items = json.loads(resp.read().decode("utf-8"))
-
-        files_info = []
-        for item in items:
-            name = item.get("name", "")
-            meta = item.get("metadata")
-            if not name or name == ".emptyFolderPlaceholder" or not isinstance(meta, dict):
-                continue
-            size_bytes = int(meta.get("size", 0))
-            updated = item.get("updated_at") or item.get("created_at") or ""
-            mtime = updated[:16].replace("T", " ") if updated else ""
-            files_info.append({
-                "name": name,
-                "size": format_size(size_bytes),
-                "bytes": size_bytes,
-                "mtime": mtime,
-            })
-        return files_info
-
-    def get_stats(self):
-        return {
-            "mode": self.mode_label,
-            "total": "Supabase Cloud",
-            "used": "Persistent",
-            "free": "Cloud Bucket",
-            "percent_used": 0,
-        }
-
-    def save_file(self, filename, data):
-        ctype, _ = mimetypes.guess_type(filename)
-        req = urllib.request.Request(
-            self._object_url(filename),
-            data=data,
-            headers=self._headers({
-                "Content-Type": ctype or "application/octet-stream",
-                "x-upsert": "true",
-            }),
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=120):
-            pass
-
-    def delete_file(self, filename):
-        req = urllib.request.Request(
-            self._object_url(filename),
-            headers=self._headers(),
-            method="DELETE",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=15):
-                return True
-        except urllib.error.HTTPError as err:
-            if err.code in (400, 404):
-                return False
-            raise
-
-    def open_download(self, filename):
-        req = urllib.request.Request(
-            self._object_url(filename),
-            headers=self._headers(),
-            method="GET",
-        )
-        try:
-            resp = urllib.request.urlopen(req, timeout=60)
-            length_hdr = resp.headers.get("Content-Length")
-            size = int(length_hdr) if length_hdr and length_hdr.isdigit() else None
-            return resp, size
-        except urllib.error.HTTPError as err:
-            if err.code in (400, 404):
-                return None, None
-            raise
-
-
-STORAGE = (
-    SupabaseStorage(SUPABASE_URL, SUPABASE_KEY, SUPABASE_BUCKET)
-    if (SUPABASE_URL and SUPABASE_KEY)
-    else LocalStorage(SHARED_DIR)
-)
 
 
 def get_network_interfaces():
@@ -298,59 +127,266 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 
 
 class FileShareHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, format, *args):
-        sys.stderr.write(f"[{datetime.now().strftime('%H:%M:%S')}] {args[0]} - {args[1]}\n")
+        sys.stderr.write(f"[{self.log_date_time_string()}] {args[0]} - {args[1]}\n")
 
     def send_json(self, data, status=200):
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
-    def is_authorized(self, parsed_url):
-        """Validate ACCESS_PIN when configured."""
-        if not ACCESS_PIN:
-            return True
-        header_pin = self.headers.get("X-Access-Pin", "").strip()
-        if header_pin == ACCESS_PIN:
-            return True
-        qs = urllib.parse.parse_qs(parsed_url.query)
-        query_pin = qs.get("pin", [""])[0].strip()
-        return query_pin == ACCESS_PIN
+    def send_static(self, filename, content_type):
+        filepath = os.path.join(BASE_DIR, filename)
+        if not os.path.isfile(filepath):
+            self.send_error(404, "Not Found")
+            return
+        with open(filepath, "rb") as f:
+            content = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def read_json_body(self, max_bytes=1048576):
+        length = int(self.headers.get("Content-Length", 0))
+        if length <= 0 or length > max_bytes:
+            raise ValueError("Invalid JSON request size")
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _scope_prefix_for(self, ctx, view):
+        if ctx["role"] == "owner" and view == "guests":
+            return "_guests"
+        return ctx["scope_prefix"]
+
+    def _resolve_target(self, ctx, user_path, view="files", allow_empty=True):
+        """Translate workspace-relative path to full storage path safely."""
+        if ctx["role"] == "owner" and view == "guests":
+            cleaned = clean_rel_path(user_path, allow_empty=allow_empty)
+            full = join_rel("_guests", cleaned) if cleaned else "_guests"
+            return AUTH.scope_path(ctx, full, allow_empty=True, allow_owner_guests=True)
+        return AUTH.scope_path(ctx, user_path, allow_empty=allow_empty)
+
+    def _strip_scope(self, ctx, full_path, view="files"):
+        """Strip internal workspace prefix so UI only sees relative paths."""
+        prefix = self._scope_prefix_for(ctx, view)
+        if not prefix:
+            return full_path
+        if full_path == prefix:
+            return ""
+        if full_path.startswith(prefix + "/"):
+            return full_path[len(prefix) + 1:]
+        return full_path
+
+    def _require_auth(self, parsed):
+        qs = urllib.parse.parse_qs(parsed.query)
+        ctx = AUTH.resolve_context(self.headers, qs)
+        if ctx is None:
+            self.send_json(
+                {
+                    "error": "Authentication required",
+                    "pin_required": bool(ACCESS_PIN),
+                    "allow_guest_spaces": ALLOW_GUEST_SPACES,
+                },
+                401,
+            )
+            return None, qs
+        return ctx, qs
+
+    def _delete_target(self, ctx, raw_path, view="files"):
+        target = self._resolve_target(ctx, raw_path, view=view, allow_empty=False)
+        if ctx["role"] == "owner" and view == "guests" and target.startswith("_guests/"):
+            sub = target[len("_guests/"):]
+            if "/" not in sub:
+                return AUTH.delete_guest_space(sub)
+        return STORAGE.delete_item(target)
+
+    def _require_writable(self, ctx):
+        if ctx.get("read_only"):
+            self.send_json({"error": "Read-only share link cannot modify files"}, 403)
+            return False
+        return True
+
+    def _require_owner(self, ctx):
+        if ctx.get("role") != "owner":
+            self.send_json({"error": "Owner permission required"}, 403)
+            return False
+        return True
+
+    def _serve_file_stream(self, ctx, qs, raw_path, inline=False):
+        view = qs.get("view", ["files"])[0]
+        try:
+            target = self._resolve_target(ctx, raw_path, view=view, allow_empty=False)
+            if ctx["role"] == "owner" and view == "guests" and target == "_guests":
+                raise ValueError("Cannot download root")
+        except (ValueError, PermissionError) as err:
+            self.send_error(403, str(err))
+            return
+
+        range_header = self.headers.get("Range")
+        try:
+            info = STORAGE.open_download(target, range_header=range_header)
+        except Exception as err:
+            self.send_error(500, f"Error opening file: {err}")
+            return
+
+        if info is None:
+            self.send_error(404, "File Not Found")
+            return
+
+        fname = os.path.basename(target).replace('"', "")
+        disp = "inline" if inline else "attachment"
+        try:
+            with info["stream"]:
+                self.send_response(info["status"])
+                self.send_header("Content-Type", info["content_type"] if inline else "application/octet-stream")
+                self.send_header("Content-Disposition", f'{disp}; filename="{fname}"')
+                self.send_header("Accept-Ranges", "bytes")
+                if info["content_range"]:
+                    self.send_header("Content-Range", info["content_range"])
+                if info["size"] is not None:
+                    self.send_header("Content-Length", str(info["size"]))
+                self.end_headers()
+                shutil.copyfileobj(info["stream"], self.wfile, 65536)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _serve_zip(self, ctx, qs, paths_list, view="files"):
+        if not paths_list:
+            self.send_json({"error": "No items selected"}, 400)
+            return
+        file_pairs = []
+        seen_arc = set()
+        try:
+            for raw in paths_list:
+                target = self._resolve_target(ctx, raw, view=view, allow_empty=False)
+                for storage_rel, arc_rel in STORAGE.list_recursive_files(target):
+                    candidate = arc_rel
+                    idx = 1
+                    while candidate in seen_arc:
+                        root_p, ext_p = os.path.splitext(arc_rel)
+                        candidate = f"{root_p}_{idx}{ext_p}"
+                        idx += 1
+                    seen_arc.add(candidate)
+                    file_pairs.append((storage_rel, candidate))
+        except (ValueError, PermissionError) as err:
+            self.send_json({"error": str(err)}, 403)
+            return
+
+        if not file_pairs:
+            self.send_json({"error": "No files found in selection"}, 404)
+            return
+
+        fd, tmp_zip = tempfile.mkstemp(prefix="drop_bundle_", suffix=".zip")
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for storage_rel, arc_name in file_pairs:
+                    dl = STORAGE.open_download(storage_rel)
+                    if dl is None:
+                        continue
+                    with dl["stream"] as src, zf.open(arc_name, "w") as dst:
+                        shutil.copyfileobj(src, dst, 65536)
+
+            zip_size = os.stat(tmp_zip).st_size
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="termux-drop-files.zip"')
+            self.send_header("Content-Length", str(zip_size))
+            self.end_headers()
+            with open(tmp_zip, "rb") as f:
+                shutil.copyfileobj(f, self.wfile, 65536)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if os.path.exists(tmp_zip):
+                os.remove(tmp_zip)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
 
         if path == "/health":
             self.send_json({"status": "ok", "storage": STORAGE.mode_label})
             return
 
-        if path in ["/", "/index.html"]:
-            html_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
-            if os.path.isfile(html_file):
-                with open(html_file, "rb") as f:
-                    content = f.read()
-            else:
-                content = b"<h1>Termux Drop Server is running</h1>"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
+        if path in ("/", "/index.html"):
+            self.send_static("index.html", "text/html; charset=utf-8")
+            return
+        if path == "/styles.css":
+            self.send_static("styles.css", "text/css; charset=utf-8")
+            return
+        if path == "/app.js":
+            self.send_static("app.js", "application/javascript; charset=utf-8")
             return
 
-        if not self.is_authorized(parsed):
-            self.send_json({"error": "PIN required", "pin_required": True}, 401)
+        if path == "/api/session":
+            ctx = AUTH.resolve_context(self.headers, qs)
+            if ctx is None:
+                self.send_json({
+                    "authorized": False,
+                    "pin_required": bool(ACCESS_PIN),
+                    "allow_guest_spaces": ALLOW_GUEST_SPACES,
+                    "storage": STORAGE.get_stats(),
+                })
+                return
+            self.send_json({
+                "authorized": True,
+                "role": ctx["role"],
+                "read_only": ctx["read_only"],
+                "space_name": ctx["space_name"],
+                "pin_required": bool(ACCESS_PIN),
+                "allow_guest_spaces": ALLOW_GUEST_SPACES,
+                "share_info": ctx["share_info"],
+                "storage": STORAGE.get_stats(),
+            })
+            return
+
+        ctx, qs = self._require_auth(parsed)
+        if ctx is None:
             return
 
         if path == "/api/files":
+            view = qs.get("view", ["files"])[0]
+            if view == "guests" and ctx["role"] != "owner":
+                self.send_json({"error": "Owner permission required"}, 403)
+                return
+
+            req_dir = qs.get("dir", [""])[0]
             try:
-                files_info = STORAGE.list_files()
-            except Exception as e:
-                self.send_json({"error": str(e)}, 500)
+                if ctx["role"] == "share" and ctx["share_info"]["type"] == "file":
+                    target_file = ctx["share_info"]["path"]
+                    parent_dir = target_file.rsplit("/", 1)[0] if "/" in target_file else ""
+                    fname = target_file.rsplit("/", 1)[-1]
+                    entries = STORAGE.list_dir(parent_dir, include_reserved=True)
+                    matched = [e for e in entries if e["name"] == fname and not e["is_dir"]]
+                    for m in matched:
+                        m["path"] = fname
+                    items = matched
+                    clean_dir = ""
+                else:
+                    target_dir = self._resolve_target(ctx, req_dir, view=view, allow_empty=True)
+                    include_res = (ctx["role"] in ("guest", "share")) or (view == "guests")
+                    raw_items = STORAGE.list_dir(target_dir, include_reserved=include_res)
+                    items = []
+                    for item in raw_items:
+                        item_copy = dict(item)
+                        item_copy["path"] = self._strip_scope(ctx, item["path"], view=view)
+                        items.append(item_copy)
+                    clean_dir = clean_rel_path(req_dir)
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 403)
+                return
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
                 return
 
             local_urls = [
@@ -360,98 +396,244 @@ class FileShareHandler(BaseHTTPRequestHandler):
             ]
 
             self.send_json({
-                "files": files_info,
+                "dir": clean_dir,
+                "view": view,
+                "role": ctx["role"],
+                "read_only": ctx["read_only"],
+                "space_name": ctx["space_name"],
+                "files": items,
                 "storage": STORAGE.get_stats(),
                 "local_urls": local_urls,
-                "pin_required": bool(ACCESS_PIN),
             })
             return
 
         if path.startswith("/download/"):
-            filename = urllib.parse.unquote(path[len("/download/"):])
-            clean_filename = os.path.basename(filename).replace('"', "")
-            if not clean_filename:
-                self.send_error(400, "Invalid filename")
+            raw_rel = urllib.parse.unquote(path[len("/download/"):])
+            inline = qs.get("inline", ["0"])[0] == "1"
+            self._serve_file_stream(ctx, qs, raw_rel, inline=inline)
+            return
+
+        if path.startswith("/preview/"):
+            raw_rel = urllib.parse.unquote(path[len("/preview/"):])
+            self._serve_file_stream(ctx, qs, raw_rel, inline=True)
+            return
+
+        if path == "/api/zip":
+            view = qs.get("view", ["files"])[0]
+            paths_list = qs.get("path", [])
+            self._serve_zip(ctx, qs, paths_list, view=view)
+            return
+
+        if path == "/api/shares":
+            if not self._require_owner(ctx):
                 return
+            self.send_json({"shares": AUTH.list_shares()})
+            return
 
-            try:
-                stream, size = STORAGE.open_download(clean_filename)
-                if stream is None:
-                    self.send_error(404, "File Not Found")
-                    return
-
-                with stream:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Disposition", f'attachment; filename="{clean_filename}"')
-                    if size is not None:
-                        self.send_header("Content-Length", str(size))
-                    self.end_headers()
-                    shutil.copyfileobj(stream, self.wfile, 65536)
-            except Exception as e:
-                self.send_error(500, f"Error reading file: {e}")
+        if path == "/api/guests":
+            if not self._require_owner(ctx):
+                return
+            self.send_json({"guests": AUTH.list_guest_spaces()})
             return
 
         self.send_error(404, "Not Found")
 
-    def do_DELETE(self):
+    def do_PUT(self):
         parsed = urllib.parse.urlparse(self.path)
-        if not self.is_authorized(parsed):
-            self.send_json({"error": "PIN required", "pin_required": True}, 401)
+        if parsed.path != "/api/upload-raw":
+            self.send_error(404)
             return
 
-        if parsed.path.startswith("/api/delete/"):
-            filename = urllib.parse.unquote(parsed.path[len("/api/delete/"):])
-            clean_filename = os.path.basename(filename)
-            try:
-                if STORAGE.delete_file(clean_filename):
-                    self.send_json({"status": "deleted", "name": clean_filename})
-                else:
-                    self.send_json({"error": "File not found"}, 404)
-            except Exception as e:
-                self.send_json({"error": str(e)}, 500)
+        ctx, qs = self._require_auth(parsed)
+        if ctx is None or not self._require_writable(ctx):
             return
 
-        self.send_error(404)
+        view = qs.get("view", ["files"])[0]
+        raw_path = qs.get("path", [""])[0]
+        try:
+            target = self._resolve_target(ctx, raw_path, view=view, allow_empty=False)
+            content_length = int(self.headers.get("Content-Length", -1))
+            if content_length < 0:
+                raise ValueError("Content-Length header required")
+            STORAGE.save_stream(target, self.rfile, content_length)
+            self.send_json({"status": "ok", "saved": self._strip_scope(ctx, target, view=view)})
+        except (ValueError, PermissionError) as err:
+            self.send_json({"error": str(err)}, 400)
+        except Exception as err:
+            self.send_json({"error": str(err)}, 500)
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if not self.is_authorized(parsed):
-            self.send_json({"error": "PIN required", "pin_required": True}, 401)
+        path = parsed.path
+
+        if path == "/api/guest/auth":
+            try:
+                body = self.read_json_body()
+                res = AUTH.open_or_create_guest_space(body.get("space", ""), body.get("pin", ""))
+                self.send_json({"status": "ok", **res})
+            except PermissionError as err:
+                self.send_json({"error": str(err)}, 403)
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
             return
 
-        if parsed.path == "/api/upload":
+        ctx, qs = self._require_auth(parsed)
+        if ctx is None:
+            return
+
+        if path == "/api/zip":
+            try:
+                body = self.read_json_body()
+                self._serve_zip(ctx, qs, body.get("paths", []), view=body.get("view", "files"))
+            except Exception as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
+        if path == "/api/upload":
+            if not self._require_writable(ctx):
+                return
+            view = qs.get("view", ["files"])[0]
+            rel_dir = qs.get("dir", [""])[0]
             content_type = self.headers.get("Content-Type", "")
             if not content_type.startswith("multipart/form-data"):
                 self.send_json({"error": "Expected multipart/form-data"}, 400)
                 return
-
             try:
                 boundary = content_type.split("boundary=")[1].strip().encode()
                 content_length = int(self.headers.get("Content-Length", 0))
-
                 body = self.rfile.read(content_length)
                 parts = body.split(b"--" + boundary)
-
-                saved_files = []
+                saved = []
                 for part in parts:
                     if b'filename="' in part:
                         headers_part, file_data = part.split(b"\r\n\r\n", 1)
                         if file_data.endswith(b"\r\n"):
                             file_data = file_data[:-2]
-
                         headers_str = headers_part.decode("utf-8", errors="ignore")
                         for line in headers_str.split("\r\n"):
                             if "filename=" in line:
-                                fn = line.split('filename="')[1].split('"')[0]
-                                clean_fn = os.path.basename(fn)
-                                if clean_fn:
-                                    STORAGE.save_file(clean_fn, file_data)
-                                    saved_files.append(clean_fn)
+                                fn = os.path.basename(line.split('filename="')[1].split('"')[0])
+                                if fn:
+                                    rel_file = join_rel(rel_dir, fn)
+                                    target = self._resolve_target(ctx, rel_file, view=view, allow_empty=False)
+                                    STORAGE.save_bytes(target, file_data)
+                                    saved.append(self._strip_scope(ctx, target, view=view))
+                self.send_json({"status": "ok", "saved": saved})
+            except Exception as err:
+                self.send_json({"error": f"Upload failed: {err}"}, 500)
+            return
 
-                self.send_json({"status": "ok", "saved": saved_files})
-            except Exception as e:
-                self.send_json({"error": f"Upload parsing failed: {e}"}, 500)
+        if not self._require_writable(ctx):
+            return
+
+        if path == "/api/mkdir":
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                target = self._resolve_target(ctx, body.get("path", ""), view=view, allow_empty=False)
+                STORAGE.create_folder(target)
+                self.send_json({"status": "ok", "path": self._strip_scope(ctx, target, view=view)})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/move":
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                src = self._resolve_target(ctx, body.get("src", ""), view=view, allow_empty=False)
+                dst = self._resolve_target(ctx, body.get("dst", ""), view=view, allow_empty=False)
+                STORAGE.move_item(src, dst)
+                self.send_json({"status": "ok"})
+            except FileNotFoundError as err:
+                self.send_json({"error": str(err)}, 404)
+            except FileExistsError as err:
+                self.send_json({"error": str(err)}, 409)
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/delete-batch":
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                deleted = []
+                for p in body.get("paths", []):
+                    if self._delete_target(ctx, p, view=view):
+                        deleted.append(p)
+                self.send_json({"status": "ok", "deleted": deleted})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/shares":
+            if not self._require_owner(ctx):
+                return
+            try:
+                body = self.read_json_body()
+                rec = AUTH.create_share(
+                    target_path=body.get("path", ""),
+                    share_type=body.get("type", "file"),
+                    ttl_hours=float(body.get("ttl_hours", 0) or 0),
+                    label=body.get("label", ""),
+                )
+                self.send_json({"status": "ok", "share": rec})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        self.send_error(404)
+
+    def do_DELETE(self):
+        parsed = urllib.parse.urlparse(self.path)
+        ctx, qs = self._require_auth(parsed)
+        if ctx is None:
+            return
+
+        if parsed.path.startswith("/api/shares/"):
+            if not self._require_owner(ctx):
+                return
+            token = urllib.parse.unquote(parsed.path[len("/api/shares/"):])
+            if AUTH.revoke_share(token):
+                self.send_json({"status": "revoked"})
+            else:
+                self.send_json({"error": "Share not found"}, 404)
+            return
+
+        if parsed.path.startswith("/api/guests/"):
+            if not self._require_owner(ctx):
+                return
+            slug = urllib.parse.unquote(parsed.path[len("/api/guests/"):])
+            if AUTH.delete_guest_space(slug):
+                self.send_json({"status": "deleted"})
+            else:
+                self.send_json({"error": "Guest space not found"}, 404)
+            return
+
+        if parsed.path.startswith("/api/delete/"):
+            if not self._require_writable(ctx):
+                return
+            view = qs.get("view", ["files"])[0]
+            raw_rel = urllib.parse.unquote(parsed.path[len("/api/delete/"):])
+            try:
+                if self._delete_target(ctx, raw_rel, view=view):
+                    self.send_json({"status": "deleted", "name": raw_rel})
+                else:
+                    self.send_json({"error": "File not found"}, 404)
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 403)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
             return
 
         self.send_error(404)
@@ -465,7 +647,6 @@ def start_cloudflare_tunnel(port, timeout=8.0):
         termux_bin = "/data/user/0/ai.antigem/files/usr/bin/cloudflared"
         if os.path.isfile(termux_bin):
             cf_bin = termux_bin
-
     if not cf_bin:
         return None
 
@@ -513,6 +694,8 @@ def main():
         print(f"  • Shared Folder:   {SHARED_DIR}")
     if ACCESS_PIN:
         print("  • Access PIN:      Enabled")
+    if ALLOW_GUEST_SPACES:
+        print("  • Guest Spaces:    Enabled")
 
     if not IS_CLOUD:
         print("\n  📶 OFFLINE / HOTSPOT / WI-FI ACCESS (No Internet Needed):")
@@ -535,8 +718,6 @@ def main():
         print(f"  👉  {public_url}")
     else:
         print("  📡 OFFLINE MODE READY (Using Local Wi-Fi / Hotspot Only)")
-        print("  Connect friend's phone to your Hotspot (or same Wi-Fi)")
-        print("  and open the Wi-Fi / Hotspot URL shown above.")
     print("=" * 60)
     print("\n  Press Ctrl+C to stop the server.\n")
 
