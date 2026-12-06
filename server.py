@@ -140,10 +140,11 @@ class SupabaseStorage:
         self.mode_label = f"Supabase Cloud ({bucket})"
 
     def _headers(self, extra=None):
-        headers = {
-            "Authorization": f"Bearer {self.key}",
-            "apikey": self.key,
-        }
+        headers = {"apikey": self.key}
+        # Legacy service_role keys are JWTs (start with 'eyJ') and require Bearer auth;
+        # new 'sb_secret_...' keys must only be passed in the 'apikey' header.
+        if self.key.count(".") == 2:
+            headers["Authorization"] = f"Bearer {self.key}"
         if extra:
             headers.update(extra)
         return headers
