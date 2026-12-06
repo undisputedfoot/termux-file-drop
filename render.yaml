@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: termux-file-drop
+    runtime: python
+    plan: free
+    buildCommand: ""
+    startCommand: python3 server.py
+    healthCheckPath: /health
+    envVars:
+      - key: ENABLE_TUNNEL
+        value: "0"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false
+      - key: SUPABASE_BUCKET
+        value: files
+      - key: ACCESS_PIN
+        sync: false

@@ -1,44 +1,60 @@
-# ⚡ Termux Drop (Wi-Fi & Worldwide File Share)
+# ⚡ Termux Drop (Local Wi-Fi, Hotspot & Free Cloud File Share)
 
-A fast, lightweight file-sharing server for Termux / Android with integrated **Cloudflare Tunnel** support and Android background wake-lock.
+A zero-dependency file-sharing server in pure Python. Works in three ways:
+1. **Offline / Mobile Hotspot (Termux):** Share files directly with nearby phones/PCs with **zero internet**.
+2. **Remote Tunnel (Termux + Cloudflare):** Share from your phone over mobile data or Wi-Fi anywhere in the world.
+3. **Always-Online Free Cloud (No Phone / No Termux Needed):** Deploy directly to **Render** or **Hugging Face Spaces** with **Supabase Storage** so your files stay online 24/7 even when your phone is off.
 
-Allows wireless file transfers between your phone, PC, laptop, tablet, or any device in the world without port forwarding or complex network setups.
+---
 
-## ✨ Features
-- **Worldwide Access**: Integrated Cloudflare Tunnel gives you a secure `https://*.trycloudflare.com` link. Works from any PC, laptop, or other phone across different cities, even over mobile data.
-- **Local Network Support**: Also works directly over local Wi-Fi.
-- **Background Wake-Lock**: Automatically activates `termux-wake-lock` so your phone doesn't put Termux to sleep when the screen turns off.
-- **Drag & Drop Web UI**: Clean dark-mode interface with upload progress bar, search filter, and instant file management.
-- **Zero Configuration**: No account or setup required.
+## ☁️ Free Cloud Setup (No Credit Card Required)
 
-## 🚀 How to Run
+### Step 1: Create Free Persistent Cloud Storage (Supabase)
+Free cloud servers wipe local files when they restart, so store files in a free **Supabase** bucket (1 GB free, no card required):
+1. Sign up free at [supabase.com](https://supabase.com) and create a new project.
+2. Go to **Storage** → **New bucket** → name it `files` (keep it private).
+3. Go to **Project Settings** → **API** and copy:
+   - **Project URL** (`SUPABASE_URL`)
+   - **`service_role` secret key** (`SUPABASE_KEY`)
 
-Run the start script:
+### Step 2: Deploy Free Server (Pick Either One)
+
+#### Option A: Render (Easiest from GitHub)
+1. Sign up free at [render.com](https://render.com) with your GitHub account.
+2. Click **New +** → **Web Service** → select your `termux-file-drop` repository.
+3. Choose **Runtime: Python 3**, **Start Command:** `python3 server.py`, **Plan: Free**.
+4. Under **Environment Variables**, add:
+   - `SUPABASE_URL` = your Supabase Project URL
+   - `SUPABASE_KEY` = your Supabase `service_role` key
+   - `SUPABASE_BUCKET` = `files`
+   - `ACCESS_PIN` = *(optional)* a password/PIN to lock your dashboard
+5. Click **Create Web Service**. You get a permanent `https://...onrender.com` URL!
+
+#### Option B: Hugging Face Spaces (Docker)
+1. Sign up free at [huggingface.co](https://huggingface.co) → **New Space** → **Docker (Blank)**.
+2. Push or connect this repo (`Dockerfile` is included).
+3. In **Settings → Variables and secrets**, add `SUPABASE_URL`, `SUPABASE_KEY`, `SUPABASE_BUCKET=files`, and optional `ACCESS_PIN`.
+
+---
+
+## 📱 Running on Termux (Phone)
+
+### Start locally + Cloudflare Tunnel
 ```bash
-bash /data/user/0/ai.antigem/files/home/.gemini/antigravity-cli/scratch/wifi-share/start.sh
+bash start.sh
 ```
 
-When started, it outputs your public URL:
-```text
-🌐 WORLDWIDE PUBLIC ACCESS (PC, Laptop, Any Phone, Anywhere):
-👉 https://your-unique-link.trycloudflare.com
-```
+### Offline / Mobile Hotspot Only
+1. Turn on **Mobile Hotspot** (internet can be off) and connect your friend's phone to your hotspot.
+2. Open `http://localhost:8080` on your phone to see your active Hotspot IP, or open `http://<your-ip>:8080` on your friend's phone.
 
-Just open that link on your PC, laptop, or other phone!
-
-## ⚙️ Options & Customization
-
-### Share Phone Storage (e.g., Downloads or DCIM)
-```bash
-SHARED_DIR=/sdcard/Download bash start.sh
-```
-
-### Local Wi-Fi Only (Disable Tunnel)
-```bash
-ENABLE_TUNNEL=0 bash start.sh
-```
-
-### Custom Port
-```bash
-PORT=9000 bash start.sh
-```
+### Environment Variables
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PORT` | `8080` (`7860` on HF Spaces) | HTTP server port |
+| `SHARED_DIR` | `./shared` | Local folder when not using Supabase |
+| `ENABLE_TUNNEL` | `1` locally, `0` in cloud | Enable Cloudflare Tunnel |
+| `ACCESS_PIN` | *(empty)* | Optional PIN lock for web dashboard |
+| `SUPABASE_URL` | *(empty)* | Supabase project URL for cloud storage |
+| `SUPABASE_KEY` | *(empty)* | Supabase service_role key |
+| `SUPABASE_BUCKET` | `files` | Supabase Storage bucket name |

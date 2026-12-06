@@ -158,18 +158,89 @@
             box-shadow: 0 4px 12px rgba(0,0,0,0.4);
             z-index: 100;
         }
+
+        .local-card {
+            background: var(--card-bg);
+            border: 1px solid var(--border-color);
+            border-radius: var(--radius);
+            padding: 14px 16px;
+            margin-bottom: 20px;
+            display: none;
+        }
+        .local-card-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 8px;
+            font-size: 0.9rem;
+            font-weight: 600;
+            color: var(--primary);
+        }
+        .local-url-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            background: #0f172a;
+            padding: 8px 12px;
+            border-radius: 8px;
+            margin-top: 6px;
+            font-size: 0.85rem;
+        }
+        .local-url-text {
+            font-family: monospace;
+            color: var(--text-main);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .pin-row {
+            display: flex;
+            gap: 8px;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        .pin-input {
+            flex: 1;
+            min-width: 140px;
+            background: #0f172a;
+            border: 1px solid var(--border-color);
+            color: var(--text-main);
+            padding: 8px 12px;
+            border-radius: 8px;
+            font-size: 0.9rem;
+        }
+        .pin-input:focus { outline: none; border-color: var(--primary); }
     </style>
 </head>
 <body>
     <div class="container">
         <header>
             <div class="header-title">
-                <h1>⚡ Termux Drop <span class="badge">Wi-Fi Share</span></h1>
+                <h1>⚡ Termux Drop <span class="badge" id="modeBadge">File Share</span></h1>
             </div>
             <div class="storage-pill" id="storageInfo">
-                Free: Calculating...
+                Storage: Loading...
             </div>
         </header>
+
+        <div class="local-card" id="pinCard">
+            <div class="local-card-header">
+                <span>🔒 Access PIN Required</span>
+            </div>
+            <div class="pin-row">
+                <input type="password" id="pinInput" class="pin-input" placeholder="Enter Access PIN...">
+                <button class="btn btn-primary" onclick="savePin()">Unlock</button>
+            </div>
+        </div>
+
+        <div class="local-card" id="localCard">
+            <div class="local-card-header">
+                <span>📶 Offline / Hotspot Share Links (No Internet Needed)</span>
+                <button class="btn" onclick="fetchFiles()">Refresh IP</button>
+            </div>
+            <div id="localUrlsList"></div>
+        </div>
 
         <div class="dropzone" id="dropzone">
             <svg viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
@@ -257,14 +328,91 @@
             return '📁';
         }
 
+        const localCard = document.getElementById('localCard');
+        const localUrlsList = document.getElementById('localUrlsList');
+        const pinCard = document.getElementById('pinCard');
+        const pinInput = document.getElementById('pinInput');
+        const modeBadge = document.getElementById('modeBadge');
+
+        let accessPin = localStorage.getItem('termux_drop_pin') || '';
+
+        function authHeaders() {
+            return accessPin ? { 'X-Access-Pin': accessPin } : {};
+        }
+
+        function downloadHref(encodedName) {
+            const base = `/download/${encodedName}`;
+            return accessPin ? `${base}?pin=${encodeURIComponent(accessPin)}` : base;
+        }
+
+        function savePin() {
+            accessPin = pinInput.value.trim();
+            localStorage.setItem('termux_drop_pin', accessPin);
+            fetchFiles();
+        }
+
+        pinInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') savePin();
+        });
+
+        function copyText(text) {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text).then(() => showToast('Copied: ' + text));
+            } else {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                document.body.removeChild(ta);
+                showToast('Copied: ' + text);
+            }
+        }
+
+        function renderLocalUrls(urls) {
+            if (!urls || urls.length === 0) {
+                localCard.style.display = 'none';
+                return;
+            }
+            localCard.style.display = 'block';
+            localUrlsList.innerHTML = '';
+            urls.forEach(item => {
+                const row = document.createElement('div');
+                row.className = 'local-url-row';
+                const label = document.createElement('span');
+                label.className = 'local-url-text';
+                label.textContent = `${item.url} (${item.iface})`;
+                const btn = document.createElement('button');
+                btn.className = 'btn btn-primary';
+                btn.textContent = 'Copy';
+                btn.onclick = () => copyText(item.url);
+                row.appendChild(label);
+                row.appendChild(btn);
+                localUrlsList.appendChild(row);
+            });
+        }
+
         async function fetchFiles() {
             try {
-                const res = await fetch('/api/files');
+                const res = await fetch('/api/files', { headers: authHeaders() });
+                if (res.status === 401) {
+                    pinCard.style.display = 'block';
+                    storageInfo.textContent = 'Locked';
+                    fileList.innerHTML = '<div class="empty-state">Enter Access PIN above to view files.</div>';
+                    return;
+                }
+                pinCard.style.display = 'none';
                 const data = await res.json();
                 allFiles = data.files || [];
                 if (data.storage) {
-                    storageInfo.textContent = `Free: ${data.storage.free} / ${data.storage.total}`;
+                    if (data.storage.mode && data.storage.mode.includes('Supabase')) {
+                        storageInfo.textContent = data.storage.mode;
+                        modeBadge.textContent = 'Cloud';
+                    } else {
+                        storageInfo.textContent = `Free: ${data.storage.free} / ${data.storage.total}`;
+                    }
                 }
+                renderLocalUrls(data.local_urls || []);
                 fileCount.textContent = allFiles.length;
                 renderFiles(allFiles);
             } catch (err) {
@@ -278,19 +426,22 @@
                 return;
             }
 
-            fileList.innerHTML = files.map(file => `
+            fileList.innerHTML = files.map(file => {
+                const encoded = encodeURIComponent(file.name);
+                const href = downloadHref(encoded);
+                return `
                 <div class="file-item">
                     <span class="file-icon">${getFileIcon(file.name)}</span>
                     <div class="file-details">
-                        <a href="/download/${encodeURIComponent(file.name)}" class="file-name" title="${file.name}" download>${file.name}</a>
+                        <a href="${href}" class="file-name" title="${file.name}" download>${file.name}</a>
                         <div class="file-meta">${file.size} • ${file.mtime}</div>
                     </div>
                     <div class="actions">
-                        <a href="/download/${encodeURIComponent(file.name)}" class="btn btn-primary" download>Download</a>
-                        <button class="btn btn-danger" onclick="deleteFile('${encodeURIComponent(file.name)}')">Delete</button>
+                        <a href="${href}" class="btn btn-primary" download>Download</a>
+                        <button class="btn btn-danger" onclick="deleteFile('${encoded}')">Delete</button>
                     </div>
-                </div>
-            `).join('');
+                </div>`;
+            }).join('');
         }
 
         async function handleUpload(files) {
@@ -335,6 +486,9 @@
                 };
 
                 xhr.open('POST', '/api/upload');
+                if (accessPin) {
+                    xhr.setRequestHeader('X-Access-Pin', accessPin);
+                }
                 xhr.send(formData);
             });
         }
@@ -342,7 +496,10 @@
         async function deleteFile(encodedName) {
             const rawName = decodeURIComponent(encodedName);
             try {
-                const res = await fetch(`/api/delete/${encodedName}`, { method: 'DELETE' });
+                const res = await fetch(`/api/delete/${encodedName}`, {
+                    method: 'DELETE',
+                    headers: authHeaders()
+                });
                 if (res.ok) {
                     showToast(`Deleted ${rawName}`);
                     fetchFiles();
