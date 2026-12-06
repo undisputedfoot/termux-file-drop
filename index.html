@@ -3,7 +3,10 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0b1120">
     <title>Termux Drop</title>
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -14,8 +17,12 @@
                 <span class="badge badge-warn hidden" id="readonlyBadge">Read-Only</span>
             </div>
             <div class="topbar-right">
-                <span class="pill" id="storageInfo">Storage: Loading...</span>
-                <button class="btn btn-sm" id="themeBtn" title="Toggle Dark/Light Theme">🌙 Theme</button>
+                <span class="pill" id="storagePill">
+                    <span id="storageInfo">Storage: Loading...</span>
+                    <span class="pill-bar hidden" id="storageBarWrap"><span class="pill-bar-fill" id="storageBarFill"></span></span>
+                </span>
+                <button class="btn btn-sm hidden" id="installAppBtn">📲 Install App</button>
+                <button class="btn btn-sm" id="themeBtn" title="Toggle Dark/Light Theme">☀️ Light</button>
                 <button class="btn btn-sm hidden" id="switchSpaceBtn">Switch Space</button>
             </div>
         </header>
@@ -46,11 +53,13 @@
 
         <!-- Main Workspace -->
         <main id="appMain" class="hidden">
-            <!-- Owner Navigation Tabs -->
-            <div class="nav-tabs hidden" id="ownerTabs">
+            <!-- Workspace Navigation Tabs -->
+            <div class="nav-tabs hidden" id="mainTabs">
                 <button class="tab-btn active" data-tab="files">📁 My Files</button>
-                <button class="tab-btn" data-tab="guests">👥 Guest Spaces</button>
-                <button class="tab-btn" data-tab="shares">🔗 Share Links</button>
+                <button class="tab-btn" data-tab="notes">📋 Clipboard</button>
+                <button class="tab-btn" data-tab="trash">🗑️ Trash</button>
+                <button class="tab-btn owner-only" data-tab="guests">👥 Guest Spaces</button>
+                <button class="tab-btn owner-only" data-tab="shares">🔗 Share Links</button>
             </div>
 
             <!-- Offline / Hotspot Local URLs -->
@@ -86,6 +95,7 @@
                     <div class="toolbar-controls">
                         <button class="btn btn-sm" id="newFolderBtn">📁 New Folder</button>
                         <button class="btn btn-sm hidden" id="inviteGuestBtn">👥 Invite Friend</button>
+                        <button class="btn btn-sm" id="viewModeBtn" title="Switch List / Grid View">⊞ Grid</button>
                         <input type="text" id="searchInput" class="input" placeholder="Search...">
                         <select id="sortSelect" class="select">
                             <option value="name-asc">Name (A-Z)</option>
@@ -104,12 +114,12 @@
                     <div class="batch-actions">
                         <button class="btn btn-sm btn-primary" id="batchZipBtn">📦 Download ZIP</button>
                         <button class="btn btn-sm" id="batchMoveBtn">📂 Move</button>
-                        <button class="btn btn-sm btn-danger" id="batchDeleteBtn">🗑️ Delete</button>
+                        <button class="btn btn-sm btn-danger" id="batchDeleteBtn">🗑️ Move to Trash</button>
                         <button class="btn btn-sm" id="batchClearBtn">Clear</button>
                     </div>
                 </div>
 
-                <!-- File List -->
+                <!-- File List / Grid -->
                 <div class="file-list">
                     <div class="file-header-row">
                         <input type="checkbox" class="chk" id="selectAllChk" title="Select All">
@@ -117,6 +127,37 @@
                     </div>
                     <div id="fileList">
                         <div class="empty-state">No files here yet.</div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Clipboard Drop Section -->
+            <section id="notesSection" class="hidden">
+                <div class="card">
+                    <div class="card-title">
+                        <span>📋 Clipboard Drop (Text & Links Sync)</span>
+                    </div>
+                    <div class="stack">
+                        <textarea id="noteInput" class="input" rows="3" placeholder="Paste a link, code snippet, or quick note to sync across devices..."></textarea>
+                        <div style="display:flex;justify-content:flex-end">
+                            <button class="btn btn-primary" id="saveNoteBtn">Send to Clipboard</button>
+                        </div>
+                    </div>
+                    <div id="notesList" style="margin-top:12px">
+                        <div class="empty-state">No notes yet.</div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Trash Section -->
+            <section id="trashSection" class="hidden">
+                <div class="card">
+                    <div class="card-title">
+                        <span>🗑️ Trash Bin (Recoverable Deletes)</span>
+                        <button class="btn btn-sm btn-danger" id="emptyTrashBtn">Empty Trash</button>
+                    </div>
+                    <div id="trashList">
+                        <div class="empty-state">Trash is empty.</div>
                     </div>
                 </div>
             </section>
@@ -145,12 +186,15 @@
             </div>
             <div class="modal-body" id="previewBody"></div>
             <div class="modal-footer">
+                <button class="btn btn-sm" id="prevPreviewBtn">◀ Prev</button>
+                <button class="btn btn-sm" id="nextPreviewBtn">Next ▶</button>
+                <div style="flex:1"></div>
                 <a class="btn btn-primary" id="previewDownloadBtn" download>Download</a>
             </div>
         </div>
     </div>
 
-    <!-- Dialog Modal (New Folder / Rename / Move / Share / Confirm) -->
+    <!-- Dialog Modal (New Folder / Rename / Move / Share / QR / Confirm) -->
     <div class="modal-backdrop hidden" id="dialogModal">
         <div class="modal modal-sm">
             <div class="modal-header">
@@ -163,6 +207,7 @@
     </div>
 
     <div class="toast hidden" id="toast"></div>
+    <script src="/qr.js"></script>
     <script src="/app.js"></script>
 </body>
 </html>

@@ -204,6 +204,8 @@ class AccessManager:
         if not clean_slug:
             return False
         self.storage.delete_item(join_rel("_guests", clean_slug))
+        self.storage.delete_item(f"_drop_meta/notes_guest_{clean_slug}.json")
+        self.storage.delete_item(f"_drop_meta/trash_guest_{clean_slug}.json")
         with self._lock:
             guests = self._read_json(GUESTS_META_PATH)
             if clean_slug in guests:
@@ -221,10 +223,12 @@ class AccessManager:
             if not rec:
                 return None
             if rec["type"] == "guest":
+                g_slug = rec.get("space") or rec["path"].split("/")[-1]
                 return {
                     "role": "guest",
                     "read_only": False,
                     "scope_prefix": rec["path"],
+                    "space_key": f"guest_{g_slug}",
                     "space_name": rec.get("label") or rec.get("space") or "Guest Space",
                     "share_info": rec,
                 }
@@ -232,6 +236,7 @@ class AccessManager:
                 "role": "share",
                 "read_only": True,
                 "scope_prefix": rec["path"],
+                "space_key": f"share_{share_tok}",
                 "space_name": rec.get("label") or "Shared",
                 "share_info": rec,
             }
@@ -252,6 +257,7 @@ class AccessManager:
                 "role": "guest",
                 "read_only": False,
                 "scope_prefix": join_rel("_guests", guest_space),
+                "space_key": f"guest_{guest_space}",
                 "space_name": rec.get("display_name") or guest_space,
                 "share_info": None,
             }
@@ -265,6 +271,7 @@ class AccessManager:
             "role": "owner",
             "read_only": False,
             "scope_prefix": "",
+            "space_key": "owner",
             "space_name": "My Files",
             "share_info": None,
         }

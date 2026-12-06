@@ -5,6 +5,7 @@ Supports LocalStorage (Termux / local filesystem) and SupabaseStorage (REST API)
 
 import os
 import json
+import time
 import shutil
 import tempfile
 import mimetypes
@@ -14,7 +15,7 @@ import urllib.request
 import urllib.error
 from datetime import datetime
 
-RESERVED_TOP_DIRS = {"_guests", "_drop_meta"}
+RESERVED_TOP_DIRS = {"_guests", "_drop_meta", "_trash"}
 
 EXTRA_MIME_TYPES = {
     ".pdf": "application/pdf",
@@ -160,13 +161,15 @@ class LocalStorage:
             raise ValueError("Path escapes storage root")
         return full, cleaned
 
-    def list_dir(self, rel_dir="", include_reserved=False):
+    def list_dir(self, rel_dir="", include_reserved=False, hide_trash=True):
         target, rel_dir = self._abs_path(rel_dir)
         if not os.path.isdir(target):
             return []
         items = []
         for entry in sorted(os.listdir(target), key=lambda x: x.lower()):
             if entry in (".folder", ".emptyFolderPlaceholder"):
+                continue
+            if hide_trash and entry == "_trash":
                 continue
             if rel_dir == "" and not include_reserved and entry in RESERVED_TOP_DIRS:
                 continue
@@ -228,7 +231,22 @@ class LocalStorage:
         full, _ = self._abs_path(rel_dir)
         os.makedirs(full, exist_ok=True)
 
-    def get_stats(self):
+    def get_usage_bytes(self, prefix=""):
+        target, _ = self._abs_path(prefix)
+        if os.path.isfile(target):
+            return os.stat(target).st_size
+        if not os.path.isdir(target):
+            return 0
+        total = 0
+        for root, _, files in os.walk(target):
+            for fname in files:
+                try:
+                    total += os.stat(os.path.join(root, fname)).st_size
+                except OSError:
+                    pass
+        return total
+
+    def get_stats(self, quota_bytes=0):
         try:
             total, used, free = shutil.disk_usage(self.base_dir)
             return {
@@ -236,10 +254,12 @@ class LocalStorage:
                 "total": format_size(total),
                 "used": format_size(used),
                 "free": format_size(free),
-                "percent_used": round((used / total) * 100, 1),
+                "used_bytes": used,
+                "quota_bytes": quota_bytes,
+                "percent_used": round((used / total) * 100, 1) if total else 0,
             }
         except Exception:
-            return {"mode": self.mode_label, "total": "N/A", "used": "N/A", "free": "N/A", "percent_used": 0}
+            return {"mode": self.mode_label, "total": "N/A", "used": "N/A", "free": "N/A", "used_bytes": 0, "quota_bytes": quota_bytes, "percent_used": 0}
 
     def save_bytes(self, rel_path, data):
         full, _ = self._abs_path(rel_path)
@@ -338,6 +358,7 @@ class SupabaseStorage:
         self._scheme = parsed.scheme or "https"
         self._netloc = parsed.netloc
         self._base_path = parsed.path.rstrip("/")
+        self._usage_cache = {}
 
     def _headers(self, extra=None):
         headers = {"apikey": self.key}
@@ -378,7 +399,7 @@ class SupabaseStorage:
             offset += limit
         return all_items
 
-    def list_dir(self, rel_dir="", include_reserved=False):
+    def list_dir(self, rel_dir="", include_reserved=False, hide_trash=True):
         rel_dir = clean_rel_path(rel_dir)
         raw_items = self._list_raw(rel_dir)
         items = []
@@ -386,6 +407,8 @@ class SupabaseStorage:
         for item in raw_items:
             name = item.get("name", "")
             if not name or name in (".folder", ".emptyFolderPlaceholder"):
+                continue
+            if hide_trash and name == "_trash":
                 continue
             if rel_dir == "" and not include_reserved and name in RESERVED_TOP_DIRS:
                 continue
@@ -492,13 +515,44 @@ class SupabaseStorage:
         rel_dir = clean_rel_path(rel_dir, allow_empty=False)
         self.save_bytes(join_rel(rel_dir, ".folder"), b"")
 
-    def get_stats(self):
+    def get_usage_bytes(self, prefix=""):
+        prefix = clean_rel_path(prefix)
+        now = time.time()
+        cached = self._usage_cache.get(prefix)
+        if cached and (now - cached[1]) < 15.0:
+            return cached[0]
+
+        total = 0
+        stack = [prefix]
+        while stack:
+            cur = stack.pop()
+            for child in self._list_raw(cur):
+                cname = child.get("name", "")
+                if not cname:
+                    continue
+                meta = child.get("metadata")
+                if isinstance(meta, dict):
+                    total += int(meta.get("size", 0))
+                else:
+                    stack.append(join_rel(cur, cname))
+        self._usage_cache[prefix] = (total, now)
+        return total
+
+    def get_stats(self, quota_bytes=1024 * 1024 * 1024):
+        try:
+            used = self.get_usage_bytes("")
+        except Exception:
+            used = 0
+        pct = round((used / quota_bytes) * 100, 1) if quota_bytes else 0
+        free_bytes = max(0, quota_bytes - used) if quota_bytes else 0
         return {
             "mode": self.mode_label,
-            "total": "Supabase Cloud",
-            "used": "Persistent",
-            "free": "Cloud Bucket",
-            "percent_used": 0,
+            "total": format_size(quota_bytes) if quota_bytes else "Cloud",
+            "used": format_size(used),
+            "free": format_size(free_bytes),
+            "used_bytes": used,
+            "quota_bytes": quota_bytes,
+            "percent_used": min(100.0, pct),
         }
 
     def save_bytes(self, rel_path, data):
@@ -514,6 +568,7 @@ class SupabaseStorage:
         )
         with urllib.request.urlopen(req, timeout=60):
             pass
+        self._usage_cache.clear()
 
     def read_bytes(self, rel_path):
         req = urllib.request.Request(
@@ -568,6 +623,7 @@ class SupabaseStorage:
                 resp_body = resp.read().decode("utf-8", errors="ignore")
                 if resp.status >= 400:
                     raise RuntimeError(f"Supabase upload failed ({resp.status}): {resp_body}")
+                self._usage_cache.clear()
             finally:
                 conn.close()
         finally:
@@ -609,6 +665,7 @@ class SupabaseStorage:
             for k in keys:
                 suffix = k[len(src_clean):]
                 self._move_single_key(k, dst_clean + suffix)
+        self._usage_cache.clear()
 
     def delete_item(self, rel_path):
         rel_clean = clean_rel_path(rel_path, allow_empty=False)
@@ -627,6 +684,7 @@ class SupabaseStorage:
             )
             with urllib.request.urlopen(req, timeout=30):
                 pass
+        self._usage_cache.clear()
         return True
 
     def open_download(self, rel_path, range_header=None):

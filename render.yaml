@@ -3,7 +3,7 @@ services:
     name: termux-file-drop
     runtime: python
     plan: free
-    buildCommand: python3 -m py_compile server.py storage.py auth.py
+    buildCommand: python3 -m py_compile server.py storage.py auth.py workspace.py
     startCommand: python3 server.py
     healthCheckPath: /health
     envVars:
@@ -11,6 +11,10 @@ services:
         value: "0"
       - key: ALLOW_GUEST_SPACES
         value: "1"
+      - key: CLOUD_QUOTA_MB
+        value: "1024"
+      - key: GUEST_QUOTA_MB
+        value: "100"
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_KEY

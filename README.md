@@ -4,32 +4,14 @@ A zero-dependency file-sharing server in pure Python supporting local offline Wi
 
 ## ✨ Features
 - **Folders & Organization:** Create folders, browse breadcrumbs, rename and move files or folders.
-- **In-Browser Previews:** Preview PDFs, images, videos (with HTTP Range seeking), audio, and text/code directly in the browser.
-- **Isolated Friend / Guest Spaces:** Friends can create or open their own passcode-protected space (or use an Invite Link) to upload and manage their own files without seeing or interfering with yours.
-- **Shareable Links:** Generate expiring read-only links for specific files or folders without sharing your Owner PIN, and revoke them anytime.
-- **Batch Actions & Streaming Uploads:** Multi-file/folder drag-and-drop upload queue, multi-select ZIP downloads, bulk move, and bulk delete.
-- **Polished UI:** Dark/light theme toggle, sorting by name/date/size, instant search, and mobile-responsive layout.
-
----
-
-## ☁️ Free Cloud Setup (Render + Supabase Storage)
-
-### 1. Create Persistent Storage on Supabase (1 GB Free)
-1. Sign up free at [supabase.com](https://supabase.com) and create a project.
-2. Go to **Storage** → **New bucket** → create a private bucket named **`files`**.
-3. Go to **Project Settings → API Keys** and copy **Project URL** (`SUPABASE_URL`) and the **Secret key** (`SUPABASE_KEY`).
-
-### 2. Deploy on Render (Free Plan)
-1. Connect this GitHub repo to a **Web Service** on [render.com](https://render.com).
-2. **Build Command:** `python3 -m py_compile server.py storage.py auth.py`
-3. **Start Command:** `python3 server.py`
-4. **Environment Variables:**
-   - `ENABLE_TUNNEL` = `0`
-   - `ALLOW_GUEST_SPACES` = `1`
-   - `SUPABASE_URL` = your Supabase Project URL
-   - `SUPABASE_KEY` = your Supabase Secret key (`sb_secret_...`)
-   - `SUPABASE_BUCKET` = `files`
-   - `ACCESS_PIN` = your private Owner PIN
+- **In-Browser Previews & Gallery:** Preview PDFs, images, videos (with HTTP Range seeking), audio, and text/code with **Prev / Next** navigation and a **Thumbnail Grid / List** toggle.
+- **Isolated Friend / Guest Spaces + Quotas:** Friends can open their own passcode-protected space (or use an Invite Link) with configurable size limits (`GUEST_QUOTA_MB`, default `100 MB`) so their uploads never mix with yours or fill up your cloud bucket.
+- **Real Cloud Storage Meter:** Live used/total storage progress bar for Supabase Cloud (`CLOUD_QUOTA_MB`, default `1024 MB`) and Guest Spaces.
+- **Built-in QR Codes (100% Offline SVG):** Instant scannable QR codes for Share Links, Friend Invite Links, and local Hotspot URLs.
+- **Clipboard Drop:** Sync links, text snippets, and notes per workspace with 1-click Copy.
+- **Trash & Undo Delete:** Deleted files move to a recoverable Trash bin per workspace with a 1-tap **Undo** toast, Restore, and Empty Trash.
+- **Installable PWA:** Install directly to your phone's home screen (`manifest.webmanifest` + service worker).
+- **Shareable Links & Batch Actions:** Expiring read-only links, multi-select ZIP download, bulk move, and streaming upload queue.
 
 ---
 
@@ -45,6 +27,8 @@ bash start.sh
 | `ENABLE_TUNNEL` | `1` locally, `0` in cloud | Enable Cloudflare Tunnel |
 | `ACCESS_PIN` | *(empty)* | Optional Owner PIN lock |
 | `ALLOW_GUEST_SPACES` | `1` | Allow friends to create/open isolated guest spaces |
+| `CLOUD_QUOTA_MB` | `1024` | Cloud bucket quota shown in storage bar (MB) |
+| `GUEST_QUOTA_MB` | `100` | Max upload quota per guest space in MB (`0` = unlimited) |
 | `SUPABASE_URL` | *(empty)* | Supabase Project URL |
 | `SUPABASE_KEY` | *(empty)* | Supabase Secret / `service_role` key |
 | `SUPABASE_BUCKET` | `files` | Supabase Storage bucket name |

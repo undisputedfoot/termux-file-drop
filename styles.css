@@ -115,6 +115,32 @@ body {
     padding: 6px 12px;
     border-radius: 999px;
     border: 1px solid var(--border);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.pill-bar {
+    width: 54px;
+    height: 6px;
+    background: var(--border);
+    border-radius: 999px;
+    overflow: hidden;
+}
+
+.pill-bar-fill {
+    height: 100%;
+    background: var(--primary);
+    width: 0%;
+    transition: width 0.25s;
+}
+
+.pill-bar-fill.warn {
+    background: var(--warn);
+}
+
+.pill-bar-fill.crit {
+    background: var(--danger);
 }
 
 /* Buttons & Inputs */
@@ -607,6 +633,89 @@ body {
     font-size: 0.86rem;
     box-shadow: var(--shadow);
     z-index: 300;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+/* Thumbnail Grid View */
+.file-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+    gap: 12px;
+    padding: 14px;
+}
+
+.grid-card {
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 0.15s, transform 0.12s;
+}
+
+.grid-card:hover {
+    border-color: var(--primary);
+}
+
+.grid-thumb {
+    width: 100%;
+    height: 110px;
+    border-radius: 8px;
+    background: var(--card);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    cursor: pointer;
+    font-size: 2.6rem;
+}
+
+.grid-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.grid-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.grid-actions {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+}
+
+.note-card {
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    margin-top: 10px;
+}
+
+.note-text {
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 0.9rem;
+    line-height: 1.45;
+    margin-bottom: 8px;
+}
+
+.note-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 0.76rem;
+    color: var(--dim);
 }
 
 @media (max-width: 640px) {

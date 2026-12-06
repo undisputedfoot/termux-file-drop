@@ -29,6 +29,7 @@ from storage import (
     format_size,
 )
 from auth import AccessManager
+from workspace import WorkspaceFeatures
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -45,6 +46,8 @@ ENABLE_TUNNEL = os.environ.get(
 ).lower() not in ["0", "false", "no"]
 ACCESS_PIN = os.environ.get("ACCESS_PIN", "").strip()
 ALLOW_GUEST_SPACES = os.environ.get("ALLOW_GUEST_SPACES", "1").lower() not in ["0", "false", "no"]
+CLOUD_QUOTA_MB = int(os.environ.get("CLOUD_QUOTA_MB", "1024"))
+GUEST_QUOTA_MB = int(os.environ.get("GUEST_QUOTA_MB", "100"))
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "").strip()
@@ -56,6 +59,7 @@ STORAGE = (
     else LocalStorage(SHARED_DIR, is_cloud=IS_CLOUD)
 )
 AUTH = AccessManager(STORAGE, access_pin=ACCESS_PIN, allow_guest_spaces=ALLOW_GUEST_SPACES)
+FEATURES = WorkspaceFeatures(STORAGE)
 
 tunnel_process = None
 
@@ -200,13 +204,50 @@ class FileShareHandler(BaseHTTPRequestHandler):
             return None, qs
         return ctx, qs
 
+    def _get_workspace_storage_stats(self, ctx):
+        if ctx and ctx.get("role") == "guest" and GUEST_QUOTA_MB > 0:
+            quota_bytes = GUEST_QUOTA_MB * 1024 * 1024
+            try:
+                used = STORAGE.get_usage_bytes(ctx["scope_prefix"])
+            except Exception:
+                used = 0
+            pct = round((used / quota_bytes) * 100, 1)
+            return {
+                "mode": f"Guest Quota ({GUEST_QUOTA_MB} MB)",
+                "used": format_size(used),
+                "total": format_size(quota_bytes),
+                "free": format_size(max(0, quota_bytes - used)),
+                "used_bytes": used,
+                "quota_bytes": quota_bytes,
+                "percent_used": min(100.0, pct),
+            }
+        return STORAGE.get_stats(quota_bytes=CLOUD_QUOTA_MB * 1024 * 1024)
+
+    def _check_guest_quota(self, ctx, incoming_bytes):
+        if ctx.get("role") != "guest" or GUEST_QUOTA_MB <= 0:
+            return True
+        quota_bytes = GUEST_QUOTA_MB * 1024 * 1024
+        used = STORAGE.get_usage_bytes(ctx["scope_prefix"])
+        if used + incoming_bytes > quota_bytes:
+            self.send_json(
+                {"error": f"Guest space quota exceeded (limit: {GUEST_QUOTA_MB} MB)"},
+                413,
+            )
+            return False
+        return True
+
     def _delete_target(self, ctx, raw_path, view="files"):
         target = self._resolve_target(ctx, raw_path, view=view, allow_empty=False)
         if ctx["role"] == "owner" and view == "guests" and target.startswith("_guests/"):
             sub = target[len("_guests/"):]
             if "/" not in sub:
-                return AUTH.delete_guest_space(sub)
-        return STORAGE.delete_item(target)
+                deleted = AUTH.delete_guest_space(sub)
+                return {"permanent": True, "deleted": deleted}
+            slug, inner_rel = sub.split("/", 1)
+            rec = FEATURES.move_to_trash(f"guest_{slug}", f"_guests/{slug}", target, inner_rel)
+            return {"permanent": False, "record": rec}
+        rec = FEATURES.move_to_trash(ctx["space_key"], ctx["scope_prefix"], target, raw_path)
+        return {"permanent": False, "record": rec}
 
     def _require_writable(self, ctx):
         if ctx.get("read_only"):
@@ -327,6 +368,18 @@ class FileShareHandler(BaseHTTPRequestHandler):
         if path == "/app.js":
             self.send_static("app.js", "application/javascript; charset=utf-8")
             return
+        if path == "/qr.js":
+            self.send_static("qr.js", "application/javascript; charset=utf-8")
+            return
+        if path == "/manifest.webmanifest":
+            self.send_static("manifest.webmanifest", "application/manifest+json; charset=utf-8")
+            return
+        if path == "/icon.svg":
+            self.send_static("icon.svg", "image/svg+xml")
+            return
+        if path == "/sw.js":
+            self.send_static("sw.js", "application/javascript; charset=utf-8")
+            return
 
         if path == "/api/session":
             ctx = AUTH.resolve_context(self.headers, qs)
@@ -335,7 +388,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
                     "authorized": False,
                     "pin_required": bool(ACCESS_PIN),
                     "allow_guest_spaces": ALLOW_GUEST_SPACES,
-                    "storage": STORAGE.get_stats(),
+                    "storage": self._get_workspace_storage_stats(None),
                 })
                 return
             self.send_json({
@@ -346,7 +399,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 "pin_required": bool(ACCESS_PIN),
                 "allow_guest_spaces": ALLOW_GUEST_SPACES,
                 "share_info": ctx["share_info"],
-                "storage": STORAGE.get_stats(),
+                "storage": self._get_workspace_storage_stats(ctx),
             })
             return
 
@@ -402,7 +455,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 "read_only": ctx["read_only"],
                 "space_name": ctx["space_name"],
                 "files": items,
-                "storage": STORAGE.get_stats(),
+                "storage": self._get_workspace_storage_stats(ctx),
                 "local_urls": local_urls,
             })
             return
@@ -436,6 +489,20 @@ class FileShareHandler(BaseHTTPRequestHandler):
             self.send_json({"guests": AUTH.list_guest_spaces()})
             return
 
+        if path == "/api/notes":
+            if ctx["role"] == "share":
+                self.send_json({"notes": []})
+                return
+            self.send_json({"notes": FEATURES.list_notes(ctx["space_key"])})
+            return
+
+        if path == "/api/trash":
+            if ctx["role"] == "share":
+                self.send_json({"items": []})
+                return
+            self.send_json({"items": FEATURES.list_trash(ctx["space_key"])})
+            return
+
         self.send_error(404, "Not Found")
 
     def do_PUT(self):
@@ -455,6 +522,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
             content_length = int(self.headers.get("Content-Length", -1))
             if content_length < 0:
                 raise ValueError("Content-Length header required")
+            if not self._check_guest_quota(ctx, content_length):
+                return
             STORAGE.save_stream(target, self.rfile, content_length)
             self.send_json({"status": "ok", "saved": self._strip_scope(ctx, target, view=view)})
         except (ValueError, PermissionError) as err:
@@ -503,6 +572,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
             try:
                 boundary = content_type.split("boundary=")[1].strip().encode()
                 content_length = int(self.headers.get("Content-Length", 0))
+                if not self._check_guest_quota(ctx, content_length):
+                    return
                 body = self.rfile.read(content_length)
                 parts = body.split(b"--" + boundary)
                 saved = []
@@ -564,12 +635,49 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 body = self.read_json_body()
                 view = body.get("view", "files")
                 deleted = []
+                trashed = []
                 for p in body.get("paths", []):
-                    if self._delete_target(ctx, p, view=view):
+                    res = self._delete_target(ctx, p, view=view)
+                    if res.get("permanent"):
+                        if res.get("deleted"):
+                            deleted.append(p)
+                    elif res.get("record"):
                         deleted.append(p)
-                self.send_json({"status": "ok", "deleted": deleted})
+                        trashed.append(res["record"])
+                self.send_json({"status": "ok", "deleted": deleted, "trashed": trashed})
             except (ValueError, PermissionError) as err:
                 self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/notes":
+            try:
+                body = self.read_json_body()
+                note = FEATURES.add_note(ctx["space_key"], body.get("text", ""))
+                self.send_json({"status": "ok", "note": note})
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/trash/restore":
+            try:
+                body = self.read_json_body()
+                restored = FEATURES.restore_item(ctx["space_key"], body.get("id", ""))
+                if not restored:
+                    self.send_json({"error": "Trash item not found"}, 404)
+                else:
+                    self.send_json({"status": "ok", "restored": restored})
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/trash/empty":
+            try:
+                FEATURES.empty_trash(ctx["space_key"], ctx["scope_prefix"])
+                self.send_json({"status": "ok"})
             except Exception as err:
                 self.send_json({"error": str(err)}, 500)
             return
@@ -620,14 +728,40 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "Guest space not found"}, 404)
             return
 
+        if parsed.path.startswith("/api/notes/"):
+            if not self._require_writable(ctx):
+                return
+            note_id = urllib.parse.unquote(parsed.path[len("/api/notes/"):])
+            if FEATURES.delete_note(ctx["space_key"], note_id):
+                self.send_json({"status": "deleted"})
+            else:
+                self.send_json({"error": "Note not found"}, 404)
+            return
+
+        if parsed.path.startswith("/api/trash/"):
+            if not self._require_writable(ctx):
+                return
+            trash_id = urllib.parse.unquote(parsed.path[len("/api/trash/"):])
+            if FEATURES.delete_forever(ctx["space_key"], trash_id):
+                self.send_json({"status": "deleted"})
+            else:
+                self.send_json({"error": "Trash item not found"}, 404)
+            return
+
         if parsed.path.startswith("/api/delete/"):
             if not self._require_writable(ctx):
                 return
             view = qs.get("view", ["files"])[0]
             raw_rel = urllib.parse.unquote(parsed.path[len("/api/delete/"):])
             try:
-                if self._delete_target(ctx, raw_rel, view=view):
-                    self.send_json({"status": "deleted", "name": raw_rel})
+                res = self._delete_target(ctx, raw_rel, view=view)
+                if res.get("permanent"):
+                    if res.get("deleted"):
+                        self.send_json({"status": "deleted", "name": raw_rel})
+                    else:
+                        self.send_json({"error": "File not found"}, 404)
+                elif res.get("record"):
+                    self.send_json({"status": "trashed", "name": raw_rel, "record": res["record"]})
                 else:
                     self.send_json({"error": "File not found"}, 404)
             except (ValueError, PermissionError) as err:

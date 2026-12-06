@@ -10,7 +10,8 @@
         role: 'owner',
         readOnly: false,
         spaceName: 'My Files',
-        view: 'files', // 'files' | 'guests' | 'shares'
+        view: 'files', // 'files' | 'notes' | 'trash' | 'guests' | 'shares'
+        viewMode: localStorage.getItem('drop_view_mode') || 'list',
         currentDir: '',
         items: [],
         selected: new Set(),
@@ -18,9 +19,29 @@
         search: '',
         queue: [],
         uploading: false,
+        previewFiles: [],
+        previewIndex: -1,
     };
 
     const $ = (id) => document.getElementById(id);
+
+    // --- PWA Service Worker & Install Prompt ---
+    if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+    let deferredInstallPrompt = null;
+    window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        $('installAppBtn').classList.remove('hidden');
+    });
+    $('installAppBtn').onclick = async () => {
+        if (!deferredInstallPrompt) return;
+        deferredInstallPrompt.prompt();
+        await deferredInstallPrompt.userChoice;
+        deferredInstallPrompt = null;
+        $('installAppBtn').classList.add('hidden');
+    };
 
     // --- Theme ---
     const savedTheme = localStorage.getItem('drop_theme') || 'dark';
@@ -37,13 +58,38 @@
         updateThemeBtn();
     });
 
-    // --- Helpers ---
-    function showToast(msg) {
+    // --- View Mode (List / Grid) ---
+    function updateViewModeBtn() {
+        $('viewModeBtn').textContent = state.viewMode === 'grid' ? '☰ List' : '⊞ Grid';
+    }
+    updateViewModeBtn();
+    $('viewModeBtn').onclick = () => {
+        state.viewMode = state.viewMode === 'grid' ? 'list' : 'grid';
+        localStorage.setItem('drop_view_mode', state.viewMode);
+        updateViewModeBtn();
+        renderItems();
+    };
+
+    // --- Toast (with optional Undo button) ---
+    function showToast(msg, actionLabel = '', onAction = null) {
         const el = $('toast');
-        el.textContent = msg;
+        el.innerHTML = '';
+        const txt = document.createElement('span');
+        txt.textContent = msg;
+        el.appendChild(txt);
+        if (actionLabel && onAction) {
+            const btn = document.createElement('button');
+            btn.className = 'btn btn-sm btn-primary';
+            btn.textContent = actionLabel;
+            btn.onclick = () => {
+                el.classList.add('hidden');
+                onAction();
+            };
+            el.appendChild(btn);
+        }
         el.classList.remove('hidden');
         clearTimeout(el._timer);
-        el._timer = setTimeout(() => el.classList.add('hidden'), 3200);
+        el._timer = setTimeout(() => el.classList.add('hidden'), actionLabel ? 6500 : 3200);
     }
 
     function escapeHtml(str) {
@@ -102,9 +148,17 @@
         }
     }
 
+    function getExt(name) {
+        return name.split('.').pop().toLowerCase();
+    }
+
+    function isImageFile(item) {
+        return !item.is_dir && ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg'].includes(getExt(item.name));
+    }
+
     function getIcon(item) {
         if (item.is_dir) return '📁';
-        const ext = item.name.split('.').pop().toLowerCase();
+        const ext = getExt(item.name);
         if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg'].includes(ext)) return '🖼️';
         if (['mp4', 'mkv', 'webm', 'mov', 'm4v', 'avi'].includes(ext)) return '🎬';
         if (['mp3', 'wav', 'ogg', 'm4a', 'flac'].includes(ext)) return '🎵';
@@ -123,7 +177,7 @@
         return `${(bytes / 1073741824).toFixed(2)} GB`;
     }
 
-    // --- Dialog Helper ---
+    // --- Dialog & QR Helper ---
     function openDialog(title, bodyHtml, buttons) {
         $('dialogTitle').textContent = title;
         $('dialogBody').innerHTML = bodyHtml;
@@ -146,6 +200,41 @@
     $('dialogModal').addEventListener('click', (e) => {
         if (e.target === $('dialogModal')) closeDialog();
     });
+
+    function showQrDialog(url, label = 'Scan with Phone Camera') {
+        const svg = window.makeQrSvg ? window.makeQrSvg(url, 210) : '';
+        openDialog(
+            label,
+            `<div class="stack" style="align-items:center;text-align:center">
+                ${svg}
+                <div class="mono" style="max-width:100%;font-size:0.8rem;color:var(--dim)">${escapeHtml(url)}</div>
+            </div>`,
+            [
+                { label: 'Copy Link', className: 'btn btn-primary', onClick: () => copyText(url) },
+                { label: 'Close', onClick: (close) => close() },
+            ]
+        );
+    }
+
+    // --- Storage Usage Pill ---
+    function updateStoragePill(storage) {
+        if (!storage) return;
+        const wrap = $('storageBarWrap');
+        const fill = $('storageBarFill');
+        if (storage.quota_bytes && storage.quota_bytes > 0) {
+            $('storageInfo').textContent = `${storage.used} / ${storage.total}`;
+            wrap.classList.remove('hidden');
+            const pct = Math.min(100, Number(storage.percent_used || 0));
+            fill.style.width = `${pct}%`;
+            fill.className = 'pill-bar-fill' + (pct >= 90 ? ' crit' : (pct >= 75 ? ' warn' : ''));
+        } else if (storage.free && storage.total) {
+            $('storageInfo').textContent = `Free: ${storage.free} / ${storage.total}`;
+            wrap.classList.add('hidden');
+        } else {
+            $('storageInfo').textContent = storage.mode || 'Storage';
+            wrap.classList.add('hidden');
+        }
+    }
 
     // --- Session & Auth ---
     async function initSession() {
@@ -175,12 +264,17 @@
                 ? 'Owner'
                 : (state.role === 'guest' ? `Guest: ${state.spaceName}` : `Shared: ${state.spaceName}`);
 
-            $('ownerTabs').classList.toggle('hidden', state.role !== 'owner');
+            $('mainTabs').classList.toggle('hidden', state.readOnly);
+            document.querySelectorAll('.owner-only').forEach((el) => {
+                el.classList.toggle('hidden', state.role !== 'owner');
+            });
             $('inviteGuestBtn').classList.toggle('hidden', state.role !== 'owner');
             $('dropzone').classList.toggle('hidden', state.readOnly);
             $('newFolderBtn').classList.toggle('hidden', state.readOnly);
 
-            if (state.role !== 'owner') state.view = 'files';
+            if (state.readOnly) state.view = 'files';
+            else if (state.role !== 'owner' && (state.view === 'guests' || state.view === 'shares')) state.view = 'files';
+
             syncTabsUI();
             await loadCurrentView();
         } catch (err) {
@@ -266,7 +360,9 @@
         document.querySelectorAll('.tab-btn').forEach((btn) => {
             btn.classList.toggle('active', btn.dataset.tab === state.view);
         });
-        $('browserSection').classList.toggle('hidden', state.view === 'shares');
+        $('browserSection').classList.toggle('hidden', state.view !== 'files' && state.view !== 'guests');
+        $('notesSection').classList.toggle('hidden', state.view !== 'notes');
+        $('trashSection').classList.toggle('hidden', state.view !== 'trash');
         $('sharesSection').classList.toggle('hidden', state.view !== 'shares');
     }
 
@@ -281,20 +377,10 @@
     });
 
     async function loadCurrentView() {
-        if (state.view === 'shares') {
-            await loadShares();
-        } else {
-            await fetchFiles();
-        }
-    }
-
-    function updateStoragePill(storage) {
-        if (!storage) return;
-        if (storage.mode && storage.mode.includes('Supabase')) {
-            $('storageInfo').textContent = storage.mode;
-        } else {
-            $('storageInfo').textContent = `Free: ${storage.free} / ${storage.total}`;
-        }
+        if (state.view === 'shares') return loadShares();
+        if (state.view === 'notes') return loadNotes();
+        if (state.view === 'trash') return loadTrash();
+        return fetchFiles();
     }
 
     // --- Local Hotspot URLs ---
@@ -312,12 +398,21 @@
             const span = document.createElement('span');
             span.className = 'mono';
             span.textContent = `${item.url} (${item.iface})`;
-            const btn = document.createElement('button');
-            btn.className = 'btn btn-sm btn-primary';
-            btn.textContent = 'Copy';
-            btn.onclick = () => copyText(item.url);
+            const right = document.createElement('div');
+            right.style.display = 'flex';
+            right.style.gap = '6px';
+            const qrBtn = document.createElement('button');
+            qrBtn.className = 'btn btn-sm';
+            qrBtn.textContent = 'QR';
+            qrBtn.onclick = () => showQrDialog(item.url, '📶 Scan to Open on Friend Phone');
+            const copyBtn = document.createElement('button');
+            copyBtn.className = 'btn btn-sm btn-primary';
+            copyBtn.textContent = 'Copy';
+            copyBtn.onclick = () => copyText(item.url);
+            right.appendChild(qrBtn);
+            right.appendChild(copyBtn);
             row.appendChild(span);
-            row.appendChild(btn);
+            row.appendChild(right);
             list.appendChild(row);
         });
     }
@@ -378,7 +473,7 @@
 
     function getFilteredSortedItems() {
         const q = state.search.trim().toLowerCase();
-        let list = state.items.filter((it) => it.name.toLowerCase().includes(q));
+        const list = state.items.filter((it) => it.name.toLowerCase().includes(q));
         list.sort((a, b) => {
             if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
             switch (state.sortBy) {
@@ -411,6 +506,7 @@
 
     function renderItems() {
         const list = getFilteredSortedItems();
+        state.previewFiles = list.filter((i) => !i.is_dir);
         $('listSummary').textContent = `${list.length} item${list.length === 1 ? '' : 's'}`;
         const container = $('fileList');
         container.innerHTML = '';
@@ -421,103 +517,161 @@
             return;
         }
 
-        list.forEach((item) => {
-            const row = document.createElement('div');
-            row.className = 'file-item';
+        if (state.viewMode === 'grid') {
+            const grid = document.createElement('div');
+            grid.className = 'file-grid';
+            list.forEach((item) => grid.appendChild(buildGridCard(item)));
+            container.appendChild(grid);
+        } else {
+            list.forEach((item) => container.appendChild(buildListRow(item)));
+        }
+        updateBatchBar();
+    }
 
-            const chk = document.createElement('input');
-            chk.type = 'checkbox';
-            chk.className = 'chk';
-            chk.checked = state.selected.has(item.path);
-            chk.onchange = () => {
-                if (chk.checked) state.selected.add(item.path);
-                else state.selected.delete(item.path);
-                updateBatchBar();
-            };
+    function makeCheckbox(item) {
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.className = 'chk';
+        chk.checked = state.selected.has(item.path);
+        chk.onchange = () => {
+            if (chk.checked) state.selected.add(item.path);
+            else state.selected.delete(item.path);
+            updateBatchBar();
+        };
+        return chk;
+    }
 
-            const icon = document.createElement('span');
-            icon.className = 'file-icon';
-            icon.textContent = getIcon(item);
+    function openItem(item) {
+        if (item.is_dir) {
+            state.currentDir = item.path;
+            fetchFiles();
+        } else {
+            openPreview(item);
+        }
+    }
 
-            const details = document.createElement('div');
-            details.className = 'file-details';
+    function buildListRow(item) {
+        const row = document.createElement('div');
+        row.className = 'file-item';
 
-            const nameBtn = document.createElement('button');
-            nameBtn.className = 'file-name';
-            nameBtn.textContent = item.name;
-            nameBtn.title = item.name;
-            nameBtn.onclick = () => {
-                if (item.is_dir) {
-                    state.currentDir = item.path;
-                    fetchFiles();
-                } else {
-                    openPreview(item);
-                }
-            };
+        const icon = document.createElement('span');
+        icon.className = 'file-icon';
+        icon.textContent = getIcon(item);
 
-            const meta = document.createElement('div');
-            meta.className = 'file-meta';
-            meta.textContent = item.mtime ? `${item.size} • ${item.mtime}` : item.size;
+        const details = document.createElement('div');
+        details.className = 'file-details';
 
-            details.appendChild(nameBtn);
-            details.appendChild(meta);
+        const nameBtn = document.createElement('button');
+        nameBtn.className = 'file-name';
+        nameBtn.textContent = item.name;
+        nameBtn.title = item.name;
+        nameBtn.onclick = () => openItem(item);
 
-            const actions = document.createElement('div');
-            actions.className = 'actions';
+        const meta = document.createElement('div');
+        meta.className = 'file-meta';
+        meta.textContent = item.mtime ? `${item.size} • ${item.mtime}` : item.size;
 
-            if (!item.is_dir) {
+        details.appendChild(nameBtn);
+        details.appendChild(meta);
+
+        const actions = buildItemActions(item, false);
+        row.appendChild(makeCheckbox(item));
+        row.appendChild(icon);
+        row.appendChild(details);
+        row.appendChild(actions);
+        return row;
+    }
+
+    function buildGridCard(item) {
+        const card = document.createElement('div');
+        card.className = 'grid-card';
+
+        const top = document.createElement('div');
+        top.className = 'grid-top';
+        const sizeSpan = document.createElement('span');
+        sizeSpan.className = 'file-meta';
+        sizeSpan.textContent = item.size;
+        top.appendChild(makeCheckbox(item));
+        top.appendChild(sizeSpan);
+
+        const thumb = document.createElement('div');
+        thumb.className = 'grid-thumb';
+        thumb.onclick = () => openItem(item);
+        if (isImageFile(item)) {
+            const img = document.createElement('img');
+            img.loading = 'lazy';
+            img.src = fileUrl('preview', item.path);
+            img.alt = item.name;
+            thumb.appendChild(img);
+        } else {
+            thumb.textContent = getIcon(item);
+        }
+
+        const nameBtn = document.createElement('button');
+        nameBtn.className = 'file-name';
+        nameBtn.textContent = item.name;
+        nameBtn.title = item.name;
+        nameBtn.onclick = () => openItem(item);
+
+        card.appendChild(top);
+        card.appendChild(thumb);
+        card.appendChild(nameBtn);
+        card.appendChild(buildItemActions(item, true));
+        return card;
+    }
+
+    function buildItemActions(item, compact) {
+        const actions = document.createElement('div');
+        actions.className = compact ? 'grid-actions' : 'actions';
+
+        if (!item.is_dir) {
+            if (!compact) {
                 const prevBtn = document.createElement('button');
                 prevBtn.className = 'btn btn-sm';
                 prevBtn.textContent = 'Preview';
                 prevBtn.onclick = () => openPreview(item);
                 actions.appendChild(prevBtn);
-
-                const dlLink = document.createElement('a');
-                dlLink.className = 'btn btn-sm btn-primary';
-                dlLink.textContent = 'Download';
-                dlLink.href = fileUrl('download', item.path);
-                dlLink.setAttribute('download', item.name);
-                actions.appendChild(dlLink);
-            } else {
-                const openBtn = document.createElement('button');
-                openBtn.className = 'btn btn-sm btn-primary';
-                openBtn.textContent = 'Open';
-                openBtn.onclick = () => {
-                    state.currentDir = item.path;
-                    fetchFiles();
-                };
-                actions.appendChild(openBtn);
             }
+            const dlLink = document.createElement('a');
+            dlLink.className = 'btn btn-sm btn-primary';
+            dlLink.textContent = compact ? '⬇' : 'Download';
+            dlLink.title = 'Download';
+            dlLink.href = fileUrl('download', item.path);
+            dlLink.setAttribute('download', item.name);
+            actions.appendChild(dlLink);
+        } else {
+            const openBtn = document.createElement('button');
+            openBtn.className = 'btn btn-sm btn-primary';
+            openBtn.textContent = 'Open';
+            openBtn.onclick = () => openItem(item);
+            actions.appendChild(openBtn);
+        }
 
-            if (state.role === 'owner' && state.view === 'files') {
-                const shareBtn = document.createElement('button');
-                shareBtn.className = 'btn btn-sm';
-                shareBtn.textContent = 'Share';
-                shareBtn.onclick = () => openShareDialog(item.path, item.is_dir ? 'folder' : 'file', item.name);
-                actions.appendChild(shareBtn);
-            }
+        if (state.role === 'owner' && state.view === 'files') {
+            const shareBtn = document.createElement('button');
+            shareBtn.className = 'btn btn-sm';
+            shareBtn.textContent = compact ? '🔗' : 'Share';
+            shareBtn.title = 'Share link & QR';
+            shareBtn.onclick = () => openShareDialog(item.path, item.is_dir ? 'folder' : 'file', item.name);
+            actions.appendChild(shareBtn);
+        }
 
-            if (!state.readOnly) {
-                const moveBtn = document.createElement('button');
-                moveBtn.className = 'btn btn-sm';
-                moveBtn.textContent = 'Rename / Move';
-                moveBtn.onclick = () => openRenameMoveDialog(item);
-                actions.appendChild(moveBtn);
+        if (!state.readOnly) {
+            const moveBtn = document.createElement('button');
+            moveBtn.className = 'btn btn-sm';
+            moveBtn.textContent = compact ? '✏️' : 'Rename / Move';
+            moveBtn.title = 'Rename / Move';
+            moveBtn.onclick = () => openRenameMoveDialog(item);
+            actions.appendChild(moveBtn);
 
-                const delBtn = document.createElement('button');
-                delBtn.className = 'btn btn-sm btn-danger';
-                delBtn.textContent = 'Delete';
-                delBtn.onclick = () => confirmDelete([item.path], item.name);
-                actions.appendChild(delBtn);
-            }
-
-            row.appendChild(chk);
-            row.appendChild(icon);
-            row.appendChild(details);
-            row.appendChild(actions);
-            container.appendChild(row);
-        });
-        updateBatchBar();
+            const delBtn = document.createElement('button');
+            delBtn.className = 'btn btn-sm btn-danger';
+            delBtn.textContent = compact ? '🗑️' : 'Delete';
+            delBtn.title = 'Delete';
+            delBtn.onclick = () => executeDelete([item.path], item.name);
+            actions.appendChild(delBtn);
+        }
+        return actions;
     }
 
     $('searchInput').addEventListener('input', (e) => {
@@ -542,9 +696,13 @@
         renderItems();
     };
 
-    // --- Preview Modal ---
+    // --- Preview Modal with Next/Prev ---
     async function openPreview(item) {
-        const ext = item.name.split('.').pop().toLowerCase();
+        state.previewIndex = state.previewFiles.findIndex((f) => f.path === item.path);
+        $('prevPreviewBtn').disabled = state.previewIndex <= 0;
+        $('nextPreviewBtn').disabled = state.previewIndex < 0 || state.previewIndex >= state.previewFiles.length - 1;
+
+        const ext = getExt(item.name);
         const previewUrl = fileUrl('preview', item.path);
         const dlUrl = fileUrl('download', item.path);
         $('previewTitle').textContent = item.name;
@@ -598,6 +756,15 @@
         $('previewModal').classList.remove('hidden');
     }
 
+    $('prevPreviewBtn').onclick = () => {
+        if (state.previewIndex > 0) openPreview(state.previewFiles[state.previewIndex - 1]);
+    };
+    $('nextPreviewBtn').onclick = () => {
+        if (state.previewIndex >= 0 && state.previewIndex < state.previewFiles.length - 1) {
+            openPreview(state.previewFiles[state.previewIndex + 1]);
+        }
+    };
+
     function closePreview() {
         $('previewBody').innerHTML = '';
         $('previewModal').classList.add('hidden');
@@ -606,8 +773,14 @@
     $('previewModal').addEventListener('click', (e) => {
         if (e.target === $('previewModal')) closePreview();
     });
+    document.addEventListener('keydown', (e) => {
+        if ($('previewModal').classList.contains('hidden')) return;
+        if (e.key === 'ArrowLeft') $('prevPreviewBtn').click();
+        if (e.key === 'ArrowRight') $('nextPreviewBtn').click();
+        if (e.key === 'Escape') closePreview();
+    });
 
-    // --- Folder / Rename / Move / Delete ---
+    // --- Folder / Rename / Move / Trash Delete + Undo ---
     $('newFolderBtn').onclick = () => {
         openDialog(
             '📁 Create New Folder',
@@ -708,35 +881,59 @@
         );
     };
 
-    function confirmDelete(paths, labelText) {
-        openDialog(
-            '🗑️ Confirm Delete',
-            `<p style="font-size:0.9rem;line-height:1.5">Are you sure you want to permanently delete <b>${escapeHtml(labelText)}</b>?</p>`,
-            [
-                { label: 'Cancel', onClick: (close) => close() },
-                {
-                    label: 'Delete',
-                    className: 'btn btn-danger',
-                    onClick: async (close) => {
-                        const res = await fetch('/api/delete-batch', {
-                            method: 'POST',
-                            headers: authHeaders({ 'Content-Type': 'application/json' }),
-                            body: JSON.stringify({ paths, view: state.view }),
-                        });
-                        const data = await res.json();
-                        if (!res.ok) return showToast(data.error || 'Delete failed');
-                        close();
-                        showToast(`Deleted ${data.deleted.length} item(s)`);
-                        fetchFiles();
+    async function executeDelete(paths, labelText) {
+        if (state.view === 'guests' && !state.currentDir) {
+            // Deleting an entire guest space is permanent — ask confirmation first
+            openDialog(
+                '🗑️ Delete Guest Space',
+                `<p style="font-size:0.9rem;line-height:1.5">Permanently delete guest space <b>${escapeHtml(labelText)}</b> and all its files?</p>`,
+                [
+                    { label: 'Cancel', onClick: (close) => close() },
+                    {
+                        label: 'Delete Forever',
+                        className: 'btn btn-danger',
+                        onClick: async (close) => {
+                            await runDeleteBatch(paths, labelText);
+                            close();
+                        },
                     },
-                },
-            ]
-        );
+                ]
+            );
+            return;
+        }
+        await runDeleteBatch(paths, labelText);
+    }
+
+    async function runDeleteBatch(paths, labelText) {
+        const res = await fetch('/api/delete-batch', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ paths, view: state.view }),
+        });
+        const data = await res.json();
+        if (!res.ok) return showToast(data.error || 'Delete failed');
+        fetchFiles();
+        const trashed = data.trashed || [];
+        if (trashed.length > 0) {
+            showToast(`Moved ${labelText} to Trash`, 'Undo', async () => {
+                for (const t of trashed) {
+                    await fetch('/api/trash/restore', {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ id: t.id }),
+                    });
+                }
+                showToast('Restored!');
+                fetchFiles();
+            });
+        } else {
+            showToast(`Deleted ${labelText}`);
+        }
     }
 
     $('batchDeleteBtn').onclick = () => {
         const paths = Array.from(state.selected);
-        if (paths.length) confirmDelete(paths, `${paths.length} selected item(s)`);
+        if (paths.length) executeDelete(paths, `${paths.length} item(s)`);
     };
 
     $('batchZipBtn').onclick = async () => {
@@ -767,7 +964,146 @@
         }
     };
 
-    // --- Share Links & Friend Invites ---
+    // --- Clipboard Notes ---
+    async function loadNotes() {
+        const res = await fetch('/api/notes', { headers: authHeaders() });
+        const data = await res.json();
+        const notes = data.notes || [];
+        const container = $('notesList');
+        if (!notes.length) {
+            container.innerHTML = '<div class="empty-state">No clipboard notes yet. Paste a link or text above!</div>';
+            return;
+        }
+        container.innerHTML = '';
+        notes.forEach((n) => {
+            const card = document.createElement('div');
+            card.className = 'note-card';
+            const txt = document.createElement('div');
+            txt.className = 'note-text';
+            txt.textContent = n.text;
+            const foot = document.createElement('div');
+            foot.className = 'note-foot';
+            const ts = document.createElement('span');
+            ts.textContent = new Date(n.created_at * 1000).toLocaleString();
+            const acts = document.createElement('div');
+            acts.style.display = 'flex';
+            acts.style.gap = '6px';
+            const cp = document.createElement('button');
+            cp.className = 'btn btn-sm btn-primary';
+            cp.textContent = 'Copy';
+            cp.onclick = () => copyText(n.text);
+            const del = document.createElement('button');
+            del.className = 'btn btn-sm btn-danger';
+            del.textContent = 'Delete';
+            del.onclick = async () => {
+                await fetch(`/api/notes/${encodeURIComponent(n.id)}`, { method: 'DELETE', headers: authHeaders() });
+                loadNotes();
+            };
+            acts.appendChild(cp);
+            acts.appendChild(del);
+            foot.appendChild(ts);
+            foot.appendChild(acts);
+            card.appendChild(txt);
+            card.appendChild(foot);
+            container.appendChild(card);
+        });
+    }
+
+    $('saveNoteBtn').onclick = async () => {
+        const text = $('noteInput').value.trim();
+        if (!text) return showToast('Type or paste something first');
+        const res = await fetch('/api/notes', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ text }),
+        });
+        const data = await res.json();
+        if (!res.ok) return showToast(data.error || 'Failed to save note');
+        $('noteInput').value = '';
+        showToast('Saved to Clipboard Drop!');
+        loadNotes();
+    };
+
+    // --- Trash Bin ---
+    async function loadTrash() {
+        const res = await fetch('/api/trash', { headers: authHeaders() });
+        const data = await res.json();
+        const items = data.items || [];
+        const container = $('trashList');
+        if (!items.length) {
+            container.innerHTML = '<div class="empty-state">Trash is empty.</div>';
+            return;
+        }
+        container.innerHTML = '';
+        items.forEach((it) => {
+            const row = document.createElement('div');
+            row.className = 'file-item';
+            const icon = document.createElement('span');
+            icon.className = 'file-icon';
+            icon.textContent = it.is_dir ? '📁' : '📄';
+            const det = document.createElement('div');
+            det.className = 'file-details';
+            const nm = document.createElement('div');
+            nm.className = 'file-name';
+            nm.textContent = it.original_path || it.name;
+            const mt = document.createElement('div');
+            mt.className = 'file-meta';
+            mt.textContent = `Deleted ${new Date(it.deleted_at * 1000).toLocaleString()}`;
+            det.appendChild(nm);
+            det.appendChild(mt);
+
+            const acts = document.createElement('div');
+            acts.className = 'actions';
+            const rest = document.createElement('button');
+            rest.className = 'btn btn-sm btn-primary';
+            rest.textContent = 'Restore';
+            rest.onclick = async () => {
+                await fetch('/api/trash/restore', {
+                    method: 'POST',
+                    headers: authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ id: it.id }),
+                });
+                showToast(`Restored ${it.name}`);
+                loadTrash();
+            };
+            const perm = document.createElement('button');
+            perm.className = 'btn btn-sm btn-danger';
+            perm.textContent = 'Delete Forever';
+            perm.onclick = async () => {
+                await fetch(`/api/trash/${encodeURIComponent(it.id)}`, { method: 'DELETE', headers: authHeaders() });
+                showToast('Permanently deleted');
+                loadTrash();
+            };
+            acts.appendChild(rest);
+            acts.appendChild(perm);
+            row.appendChild(icon);
+            row.appendChild(det);
+            row.appendChild(acts);
+            container.appendChild(row);
+        });
+    }
+
+    $('emptyTrashBtn').onclick = () => {
+        openDialog(
+            '🗑️ Empty Trash',
+            '<p style="font-size:0.9rem">Permanently delete everything in Trash? This frees up storage and cannot be undone.</p>',
+            [
+                { label: 'Cancel', onClick: (close) => close() },
+                {
+                    label: 'Empty Trash',
+                    className: 'btn btn-danger',
+                    onClick: async (close) => {
+                        await fetch('/api/trash/empty', { method: 'POST', headers: authHeaders() });
+                        close();
+                        showToast('Trash emptied');
+                        loadTrash();
+                    },
+                },
+            ]
+        );
+    };
+
+    // --- Share Links & Friend Invites (with QR!) ---
     function openShareDialog(targetPath, type, defaultLabel) {
         const title = type === 'guest' ? '👥 Create Friend Upload Space Link' : `🔗 Share "${defaultLabel}"`;
         openDialog(
@@ -786,7 +1122,7 @@
             [
                 { label: 'Close', onClick: (close) => close() },
                 {
-                    label: 'Generate Link',
+                    label: 'Generate Link & QR',
                     className: 'btn btn-primary',
                     onClick: async () => {
                         const label = $('shareLabelInput').value.trim();
@@ -801,7 +1137,11 @@
                         const link = `${window.location.origin}/?share=${encodeURIComponent(data.share.token)}`;
                         const box = $('shareResultBox');
                         box.classList.remove('hidden');
-                        box.innerHTML = `<div class="local-url-row"><span class="mono">${escapeHtml(link)}</span><button class="btn btn-sm btn-primary" id="copyShareBtn">Copy</button></div>`;
+                        const qrSvg = window.makeQrSvg ? window.makeQrSvg(link, 168) : '';
+                        box.innerHTML = `
+                            <div style="margin:8px 0">${qrSvg}</div>
+                            <div class="local-url-row"><span class="mono">${escapeHtml(link)}</span><button class="btn btn-sm btn-primary" id="copyShareBtn">Copy</button></div>
+                        `;
                         $('copyShareBtn').onclick = () => copyText(link);
                         copyText(link);
                     },
@@ -837,6 +1177,10 @@
             `;
             const acts = document.createElement('div');
             acts.className = 'actions';
+            const qrBtn = document.createElement('button');
+            qrBtn.className = 'btn btn-sm';
+            qrBtn.textContent = 'QR';
+            qrBtn.onclick = () => showQrDialog(link, `QR: ${s.label}`);
             const cp = document.createElement('button');
             cp.className = 'btn btn-sm btn-primary';
             cp.textContent = 'Copy Link';
@@ -849,6 +1193,7 @@
                 showToast('Link revoked');
                 loadShares();
             };
+            acts.appendChild(qrBtn);
             acts.appendChild(cp);
             acts.appendChild(rev);
             row.appendChild(acts);
@@ -856,7 +1201,7 @@
         });
     }
 
-    // --- Streaming Upload Queue (supports files & dropped folders) ---
+    // --- Streaming Upload Queue ---
     const dropzone = $('dropzone');
     dropzone.addEventListener('click', () => $('fileInput').click());
     dropzone.addEventListener('dragover', (e) => {
