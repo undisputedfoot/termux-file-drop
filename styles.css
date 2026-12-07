@@ -1101,6 +1101,88 @@ body {
     border: 1px solid var(--success);
 }
 
+/* Simple vs All Tools Mode */
+body[data-ui="simple"] .pro-only,
+body[data-ui="simple"] .star-btn,
+body[data-ui="simple"] .file-header-row {
+    display: none !important;
+}
+
+body:not([data-ui="simple"]) .simple-only {
+    display: none !important;
+}
+
+.simple-bar {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 12px 0;
+}
+
+.simple-big-btn {
+    flex: 1;
+    min-width: 140px;
+    padding: 12px 16px !important;
+    font-size: 0.96rem !important;
+    font-weight: 600;
+    justify-content: center;
+}
+
+.tool-choice-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.tool-choice-btn {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    text-align: left;
+    padding: 12px 14px;
+    background: var(--bg-soft);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.tool-choice-btn:hover {
+    border-color: var(--primary);
+    background: var(--card-hover);
+}
+
+.tool-choice-icon {
+    font-size: 1.45rem;
+    line-height: 1;
+    flex-shrink: 0;
+}
+
+.tool-choice-title {
+    font-weight: 600;
+    font-size: 0.95rem;
+    margin-bottom: 2px;
+}
+
+.tool-choice-desc {
+    font-size: 0.8rem;
+    color: var(--dim);
+}
+
+body[data-ui="simple"] .file-item {
+    padding: 13px 14px;
+}
+
+body[data-ui="simple"] .file-name {
+    font-size: 0.98rem;
+}
+
+body[data-ui="simple"] .dropzone {
+    padding: 26px 18px;
+}
+
 @media (max-width: 640px) {
     .file-item {
         flex-wrap: wrap;

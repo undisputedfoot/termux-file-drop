@@ -18,12 +18,12 @@
                 <span class="mini-badge hidden" id="liveSyncBadge">● Live Sync</span>
             </div>
             <div class="topbar-right">
-                <span class="pill" id="storagePill">
+                <span class="pill pro-only" id="storagePill">
                     <span id="storageInfo">Storage: Loading...</span>
                     <span class="pill-bar hidden" id="storageBarWrap"><span class="pill-bar-fill" id="storageBarFill"></span></span>
                 </span>
                 <button class="btn btn-sm hidden" id="installAppBtn">📲 Install App</button>
-                <div class="accent-dots" id="accentControls" title="Theme Accent & Celebration FX">
+                <div class="accent-dots pro-only" id="accentControls" title="Theme Accent & Celebration FX">
                     <button type="button" class="accent-dot" data-accent="sky" style="background:#38bdf8" title="Sky"></button>
                     <button type="button" class="accent-dot" data-accent="emerald" style="background:#10b981" title="Emerald"></button>
                     <button type="button" class="accent-dot" data-accent="purple" style="background:#a855f7" title="Purple"></button>
@@ -31,8 +31,9 @@
                     <button type="button" class="accent-dot" data-accent="rose" style="background:#fb7185" title="Rose"></button>
                     <button type="button" class="btn btn-sm" id="funFxBtn" style="padding:2px 6px;border:none;background:transparent" title="Toggle Celebration Confetti & Sounds">🎉</button>
                 </div>
-                <button class="btn btn-sm" id="openGuideBtn" title="User Manual & Interactive Tour">📖 Guide</button>
-                <button class="btn btn-sm" id="scanQrBtn" title="Scan QR Link">📷 Scan QR</button>
+                <button class="btn btn-sm" id="openGuideBtn" title="Easy Step-by-Step Help Guide">📖 Help</button>
+                <button class="btn btn-sm" id="uiModeBtn" title="Switch between Easy Simple Mode and All Tools">✨ Simple</button>
+                <button class="btn btn-sm pro-only" id="scanQrBtn" title="Scan QR Link">📷 Scan QR</button>
                 <button class="btn btn-sm" id="themeBtn" title="Toggle Dark/Light Theme">☀️ Light</button>
                 <button class="btn btn-sm hidden" id="switchSpaceBtn">Switch Space</button>
             </div>
@@ -60,19 +61,19 @@
                 </div>
 
                 <div class="auth-panel" id="ownerLoginPanel">
-                    <h2>🔒 Owner Vault</h2>
-                    <p>Enter your private Access PIN to manage your files, folders, share links, and guest spaces.</p>
+                    <h2>🔒 Open Your Private Vault</h2>
+                    <p>Enter your secret PIN below to view, upload, and organize your files.</p>
                     <div class="stack">
-                        <input type="password" id="ownerPinInput" class="input" placeholder="Enter Owner PIN...">
-                        <button class="btn btn-primary" id="ownerUnlockBtn">Unlock My Files</button>
-                        <button class="btn hidden" id="passkeyLoginBtn">👆 Unlock with Fingerprint / FaceID</button>
-                        <button class="btn btn-sm" id="forgotOwnerPinBtn" style="align-self:flex-start;margin-top:4px">🗝️ Misplaced PIN? Recover Access</button>
+                        <input type="password" id="ownerPinInput" class="input" placeholder="Type your PIN...">
+                        <button class="btn btn-primary" id="ownerUnlockBtn">Open My Files</button>
+                        <button class="btn hidden" id="passkeyLoginBtn">👆 Open with Fingerprint / FaceID</button>
+                        <button class="btn btn-sm" id="forgotOwnerPinBtn" style="align-self:flex-start;margin-top:4px">🗝️ Forgot PIN? Recover Access</button>
                     </div>
                 </div>
 
                 <div class="auth-panel" id="guestLoginPanel">
-                    <h2>👥 Friend / Guest Space</h2>
-                    <p>Upload and manage your own files in an isolated folder without accessing or affecting anyone else's files.</p>
+                    <h2>👥 Friend Folder</h2>
+                    <p>Create or open a separate private folder just for yourself or a friend.</p>
                     <div class="stack">
                         <input type="text" id="guestSpaceInput" class="input" placeholder="Space name (e.g. alex-notes)">
                         <input type="password" id="guestPinInput" class="input" placeholder="Create or enter space passcode (3+ chars)">
@@ -87,12 +88,12 @@
             <!-- Workspace Navigation Tabs -->
             <div class="nav-tabs hidden" id="mainTabs">
                 <button class="tab-btn active" data-tab="files">📁 My Files</button>
-                <button class="tab-btn" data-tab="notes">📋 Clipboard</button>
-                <button class="tab-btn" data-tab="p2p">📡 P2P Beam</button>
-                <button class="tab-btn" data-tab="analytics">📊 Analytics</button>
+                <button class="tab-btn pro-only" data-tab="notes">📋 Clipboard</button>
+                <button class="tab-btn pro-only" data-tab="p2p">📡 P2P Beam</button>
+                <button class="tab-btn pro-only" data-tab="analytics">📊 Analytics</button>
                 <button class="tab-btn" data-tab="trash">🗑️ Trash</button>
-                <button class="tab-btn owner-only" data-tab="guests">👥 Guest Spaces</button>
-                <button class="tab-btn owner-only" data-tab="shares">🔗 Share Links</button>
+                <button class="tab-btn owner-only pro-only" data-tab="guests">👥 Guest Spaces</button>
+                <button class="tab-btn owner-only pro-only" data-tab="shares">🔗 Share Links</button>
                 <button class="tab-btn owner-only" data-tab="settings">⚙️ Settings</button>
             </div>
 
@@ -109,14 +110,21 @@
             <section id="browserSection">
                 <div class="dropzone" id="dropzone">
                     <svg viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
-                    <h2>Drop files or folders here to upload</h2>
-                    <p>or tap to select files (streaming queue + optional compression &amp; AES-GCM encryption)</p>
+                    <h2 id="dropTitle">Tap here to add photos or files</h2>
+                    <p id="dropSubtitle">Or drop files anywhere inside this box</p>
                     <input type="file" id="fileInput" multiple class="hidden">
                     <input type="file" id="scanPdfInput" accept="image/*" capture="environment" multiple class="hidden">
                 </div>
 
-                <!-- Quick Create & Upload Options -->
-                <div class="quick-bar" id="quickBar">
+                <!-- Calm 3-Button Action Bar for Simple Mode -->
+                <div class="simple-bar simple-only" id="simpleActionBar">
+                    <button class="btn btn-primary simple-big-btn" id="simpleUploadBtn">📤 Add Files</button>
+                    <button class="btn simple-big-btn" id="simpleNewFolderBtn">📁 New Folder</button>
+                    <button class="btn simple-big-btn" id="simpleToolsBtn">🛠️ Helpful Tools</button>
+                </div>
+
+                <!-- Quick Create & Upload Options (All Tools Mode) -->
+                <div class="quick-bar pro-only" id="quickBar">
                     <div class="quick-group">
                         <button class="btn btn-sm" id="voiceNoteBtn">🎙️ Voice Note</button>
                         <button class="btn btn-sm" id="scanPdfBtn">📷 Scan to PDF</button>
@@ -144,15 +152,15 @@
                 <div class="toolbar">
                     <div class="breadcrumbs" id="breadcrumbs"></div>
                     <div class="toolbar-controls">
-                        <button class="btn btn-sm" id="newFolderBtn">📁 New Folder</button>
-                        <button class="btn btn-sm hidden" id="inviteGuestBtn">👥 Invite Friend</button>
-                        <button class="btn btn-sm hidden" id="playlistBtn">🎵 Play Audio</button>
-                        <button class="btn btn-sm hidden" id="slideshowBtn">🖼️ Slideshow</button>
-                        <button class="btn btn-sm" id="viewModeBtn" title="Switch List / Grid View">⊞ Grid</button>
-                        <input type="text" id="searchInput" class="input" placeholder="Search... (press /)">
-                        <label class="toggle-label"><input type="checkbox" id="globalSearchChk"> 🌐 All Folders</label>
-                        <label class="toggle-label"><input type="checkbox" id="contentSearchChk"> 🔎 Inside Files</label>
-                        <select id="sortSelect" class="select">
+                        <button class="btn btn-sm pro-only" id="newFolderBtn">📁 New Folder</button>
+                        <button class="btn btn-sm hidden pro-only" id="inviteGuestBtn">👥 Invite Friend</button>
+                        <button class="btn btn-sm hidden pro-only" id="playlistBtn">🎵 Play Audio</button>
+                        <button class="btn btn-sm hidden pro-only" id="slideshowBtn">🖼️ Slideshow</button>
+                        <button class="btn btn-sm pro-only" id="viewModeBtn" title="Switch List / Grid View">⊞ Grid</button>
+                        <input type="text" id="searchInput" class="input" placeholder="Find a file by name...">
+                        <label class="toggle-label pro-only"><input type="checkbox" id="globalSearchChk"> 🌐 All Folders</label>
+                        <label class="toggle-label pro-only"><input type="checkbox" id="contentSearchChk"> 🔎 Inside Files</label>
+                        <select id="sortSelect" class="select pro-only">
                             <option value="name-asc">Starred + Name (A-Z)</option>
                             <option value="name-desc">Name (Z-A)</option>
                             <option value="date-desc">Newest first</option>
@@ -297,6 +305,24 @@
                         </p>
                         <div id="passkeysList">
                             <div class="empty-state">No passkeys registered yet.</div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-title">
+                            <span>🎨 Theme & Fun Effects</span>
+                        </div>
+                        <p style="font-size:0.83rem;color:var(--dim);margin-bottom:10px">Pick your favorite color theme or switch between <strong>Simple Mode</strong> and <strong>All Tools Mode</strong>.</p>
+                        <div class="row wrap" style="gap:10px;align-items:center">
+                            <div class="accent-dots" id="settingsAccentControls">
+                                <button type="button" class="accent-dot" data-accent="sky" style="background:#38bdf8" title="Sky"></button>
+                                <button type="button" class="accent-dot" data-accent="emerald" style="background:#10b981" title="Emerald"></button>
+                                <button type="button" class="accent-dot" data-accent="purple" style="background:#a855f7" title="Purple"></button>
+                                <button type="button" class="accent-dot" data-accent="amber" style="background:#f59e0b" title="Amber"></button>
+                                <button type="button" class="accent-dot" data-accent="rose" style="background:#fb7185" title="Rose"></button>
+                            </div>
+                            <button type="button" class="btn btn-sm" id="settingsFunFxBtn">🎉 Celebration FX</button>
+                            <button type="button" class="btn btn-sm" id="settingsModeToggleBtn">Switch to All Tools</button>
                         </div>
                     </div>
 

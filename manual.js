@@ -181,11 +181,12 @@
 
     function startGuidedTour() {
         const steps = [
-            { sel: '#openGuideBtn', text: 'Tap 📖 Guide anytime to search the manual, view shortcuts, or replay this tour.' },
-            { sel: '#accentControls', text: 'Personalize your vibe with accent colors and 🎉 confetti/sound toggles!' },
-            { sel: '#dropzone', text: 'Drag & drop files or folders here — works offline on Wi-Fi or anywhere online.' },
-            { sel: '#docStudioQuickBtn', text: 'Open 🔄 PDF / Doc Studio to create Word (.docx) or PDF docs, edit pages, merge, or inspect/scrub hidden metadata.' },
-            { sel: '[data-tab="settings"]', text: 'Visit ⚙️ Settings to generate your 🆘 Emergency Recovery Key (so you never get locked out), manage Passkeys, or set backups.' },
+            { sel: '#openGuideBtn', text: 'Tap 📖 Help anytime for plain-English guides or to replay this tour.' },
+            { sel: '#uiModeBtn', text: 'Stay in ✨ Easy View for a calm, simple layout — or tap here anytime to show ⚡ Full Tools.' },
+            { sel: '#dropzone', text: 'Tap here (or drag files in) to save your photos, PDFs, or documents.' },
+            { sel: '#simpleToolsBtn', text: 'Tap 🛠️ Helpful Tools for 1-click privacy cleaning, PDF editing, PDF ↔ Word conversion, or voice notes.' },
+            { sel: '#docStudioQuickBtn', text: 'Open 🔄 PDF / Doc Studio to create Word (.docx) or PDF docs, edit pages, merge, or scrub hidden metadata.' },
+            { sel: '[data-tab="settings"]', text: 'Visit ⚙️ Settings to pick your favorite colors and save an 🆘 Emergency Recovery Key in case you ever forget a PIN.' },
         ].filter((s) => {
             const el = document.querySelector(s.sel);
             return el && el.offsetParent !== null;

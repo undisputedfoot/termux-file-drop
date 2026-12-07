@@ -15,6 +15,7 @@
         readOnly: false,
         spaceName: 'My Files',
         view: 'files', // 'files' | 'notes' | 'p2p' | 'analytics' | 'trash' | 'guests' | 'shares' | 'settings'
+        uiMode: localStorage.getItem('td_ui_mode') || 'simple',
         viewMode: localStorage.getItem('drop_view_mode') || 'list',
         currentDir: '',
         items: [],
@@ -380,6 +381,7 @@
             });
             $('inviteGuestBtn').classList.toggle('hidden', state.role !== 'owner');
             $('dropzone').classList.toggle('hidden', state.readOnly);
+            $('simpleActionBar')?.classList.toggle('hidden', state.readOnly);
             $('quickBar').classList.toggle('hidden', state.readOnly);
             $('newFolderBtn').classList.toggle('hidden', state.readOnly);
 
@@ -641,7 +643,7 @@
     async function fetchFiles() {
         try {
             const isContent = Boolean($('contentSearchChk')?.checked);
-            const isGlobal = ($('globalSearchChk')?.checked || isContent) && state.search.trim().length > 0;
+            const isGlobal = ($('globalSearchChk')?.checked || isContent || state.uiMode === 'simple') && state.search.trim().length > 0;
             const params = isGlobal
                 ? new URLSearchParams({ q: state.search.trim(), view: state.view, content: isContent ? '1' : '0' })
                 : new URLSearchParams({ dir: state.currentDir, view: state.view });
@@ -1057,9 +1059,293 @@
         return card;
     }
 
+    function openItemActionsSheet(item) {
+        const ext = getExt(item.name);
+        const options = [];
+        if (item.is_dir) {
+            options.push({
+                icon: (item.locked && !item.unlocked) ? '🔓' : '📂',
+                title: (item.locked && !item.unlocked) ? 'Unlock & Open Folder' : 'Open Folder',
+                desc: 'Look inside this folder',
+                onClick: () => openItem(item),
+            });
+            if (!state.readOnly && state.view === 'files') {
+                options.push({
+                    icon: item.locked ? '🗝️' : '🔒',
+                    title: item.locked ? 'Unlock / Forgot Folder Password?' : 'Put a Password on This Folder',
+                    desc: item.locked ? 'Enter password or recover access with your PIN / Recovery Key' : 'Keep this folder private with a passcode',
+                    onClick: () => item.locked
+                        ? openUnlockFolderDialog(item.path, item.lock_hint || '', () => fetchFiles())
+                        : openLockFolderDialog(item),
+                });
+            }
+            if (state.role === 'owner' && state.view === 'guests' && !state.currentDir) {
+                options.push({
+                    icon: '🔑',
+                    title: 'Reset Friend’s Passcode',
+                    desc: 'Set a new password if they misplaced theirs',
+                    onClick: () => openDialog(
+                        `🔑 Reset Passcode — ${item.name}`,
+                        `<div class="stack"><input id="rstGuestPinInp" type="password" class="input" placeholder="New friend passcode (3+ chars)" /></div>`,
+                        [
+                            { label: 'Cancel', onClick: (c) => c() },
+                            {
+                                label: 'Save',
+                                className: 'btn btn-primary',
+                                onClick: async (close) => {
+                                    const new_pin = ($('rstGuestPinInp')?.value || '').trim();
+                                    if (new_pin.length < 3) return showToast('Min 3 characters');
+                                    const res = await fetch('/api/guests/reset-pin', {
+                                        method: 'POST',
+                                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                                        body: JSON.stringify({ slug: item.name, new_pin }),
+                                    });
+                                    if (!res.ok) return showToast('Could not reset passcode');
+                                    close();
+                                    showToast(`Updated passcode for ${item.name}`);
+                                },
+                            },
+                        ]
+                    ),
+                });
+            }
+        } else if (ext === 'tdenc') {
+            options.push({
+                icon: '🔓',
+                title: 'Decrypt & Open File',
+                desc: 'Enter the secret passphrase to unlock this encrypted file',
+                onClick: () => openEncryptedDecryptDialog(item),
+            });
+        } else {
+            options.push({
+                icon: '👀',
+                title: 'View File',
+                desc: 'Look at this photo, video, PDF, or text right on screen',
+                onClick: () => openPreview(item),
+            });
+            options.push({
+                icon: '⬇️',
+                title: 'Save to This Device',
+                desc: 'Download a copy onto your phone or computer',
+                onClick: () => {
+                    const a = document.createElement('a');
+                    a.href = fileUrl('download', item.path);
+                    a.download = item.name;
+                    a.click();
+                },
+            });
+            if (!state.readOnly && ['jpg', 'jpeg', 'png', 'pdf', 'docx', 'pptx', 'xlsx'].includes(ext)) {
+                options.push({
+                    icon: '🕵️',
+                    title: 'Check & Remove Hidden Info (Metadata)',
+                    desc: 'See GPS location, camera, or author info and erase it in one tap',
+                    onClick: () => window.DropDocStudio?.openMetadataModal(item),
+                });
+            }
+            if (!state.readOnly && ext === 'pdf') {
+                options.push({
+                    icon: '📄',
+                    title: 'Edit This PDF',
+                    desc: 'Remove pages, change page order, rotate pages, or add a stamp',
+                    onClick: () => window.DropDocStudio?.openPdfEditorModal(item),
+                });
+            }
+            if (!state.readOnly && (ext === 'pdf' || ext === 'docx')) {
+                options.push({
+                    icon: '🔄',
+                    title: ext === 'pdf' ? 'Turn PDF into Word (.docx)' : 'Turn Word (.docx) into PDF',
+                    desc: 'Convert cleanly between PDF and Microsoft Word',
+                    onClick: () => window.DropDocStudio?.openConverterModal(item),
+                });
+            }
+        }
+
+        if (state.role === 'owner' && state.view === 'files') {
+            options.push({
+                icon: '🔗',
+                title: 'Send to Someone (Share Link & QR)',
+                desc: 'Create an easy link or QR code to share with family or friends',
+                onClick: () => openShareDialog(item.path, item.is_dir ? 'folder' : 'file', item.name),
+            });
+        }
+        if (!state.readOnly) {
+            options.push({
+                icon: '✏️',
+                title: 'Rename or Move',
+                desc: 'Give this item a clearer name or move it to another folder',
+                onClick: () => openRenameMoveDialog(item),
+            });
+            options.push({
+                icon: '🗑️',
+                title: 'Move to Trash',
+                desc: 'Safely remove it (you can bring it back from Trash anytime)',
+                onClick: () => executeDelete([item.path], item.name),
+            });
+        }
+
+        openDialog(
+            `What would you like to do with "${item.name}"?`,
+            `<div class="tool-choice-grid">
+                ${options.map((o, i) => `
+                    <button type="button" class="tool-choice-btn" data-opt="${i}">
+                        <span class="tool-choice-icon">${o.icon}</span>
+                        <div>
+                            <div class="tool-choice-title">${escapeHtml(o.title)}</div>
+                            <div class="tool-choice-desc">${escapeHtml(o.desc)}</div>
+                        </div>
+                    </button>
+                `).join('')}
+            </div>`,
+            [{ label: 'Close', onClick: (c) => c() }]
+        );
+        document.querySelectorAll('#dialogBody [data-opt]').forEach((btn) => {
+            btn.onclick = () => {
+                const idx = Number(btn.dataset.opt);
+                closeDialog();
+                options[idx]?.onClick();
+            };
+        });
+    }
+
+    function openHelpfulToolsMenu() {
+        const metaItems = state.items.filter((it) => !it.is_dir && ['jpg', 'jpeg', 'png', 'pdf', 'docx', 'pptx', 'xlsx'].includes(getExt(it.name)));
+        const pdfItems = state.items.filter((it) => !it.is_dir && getExt(it.name) === 'pdf');
+        const tools = [
+            {
+                icon: '🕵️',
+                title: 'Clean Hidden Photo / File Info (Metadata)',
+                desc: 'Remove GPS location, camera model, or author name before sharing',
+                onClick: () => {
+                    if (!metaItems.length) return showToast('Open a folder with photos, PDFs, or Word files first');
+                    if (metaItems.length === 1) return window.DropDocStudio?.openMetadataModal(metaItems[0]);
+                    openDialog(
+                        '🕵️ Pick a file to inspect & clean',
+                        `<div class="tool-choice-grid">${metaItems.map((it, i) => `<button type="button" class="tool-choice-btn" data-mi="${i}"><span class="tool-choice-icon">${getIcon(it)}</span><div><div class="tool-choice-title">${escapeHtml(it.name)}</div><div class="tool-choice-desc">${escapeHtml(it.size)}</div></div></button>`).join('')}</div>`,
+                        [{ label: 'Cancel', onClick: (c) => c() }]
+                    );
+                    document.querySelectorAll('[data-mi]').forEach((b) => {
+                        b.onclick = () => { closeDialog(); window.DropDocStudio?.openMetadataModal(metaItems[Number(b.dataset.mi)]); };
+                    });
+                },
+            },
+            {
+                icon: '📄',
+                title: 'Edit a PDF (Delete, Rotate, Reorder or Stamp)',
+                desc: 'Clean up PDF pages or add a stamp without any extra software',
+                onClick: () => {
+                    if (!pdfItems.length) return showToast('Add or open a PDF file in this folder first');
+                    if (pdfItems.length === 1) return window.DropDocStudio?.openPdfEditorModal(pdfItems[0]);
+                    openDialog(
+                        '📄 Pick a PDF to edit',
+                        `<div class="tool-choice-grid">${pdfItems.map((it, i) => `<button type="button" class="tool-choice-btn" data-pi="${i}"><span class="tool-choice-icon">📕</span><div><div class="tool-choice-title">${escapeHtml(it.name)}</div></div></button>`).join('')}</div>`,
+                        [{ label: 'Cancel', onClick: (c) => c() }]
+                    );
+                    document.querySelectorAll('[data-pi]').forEach((b) => {
+                        b.onclick = () => { closeDialog(); window.DropDocStudio?.openPdfEditorModal(pdfItems[Number(b.dataset.pi)]); };
+                    });
+                },
+            },
+            {
+                icon: '🔗',
+                title: 'Combine Multiple PDFs Into One',
+                desc: 'Put 2 or more PDF files together in order',
+                onClick: () => window.DropDocStudio?.openPdfMergeModal(state.items),
+            },
+            {
+                icon: '🔄',
+                title: 'Convert PDF ↔ Word (.docx) or Write Document',
+                desc: 'Turn PDFs into Word files, Word into PDF, or write a brand-new document',
+                onClick: () => window.DropDocStudio?.openConverterModal(null),
+            },
+            {
+                icon: '📷',
+                title: 'Scan Paper With Camera → Save as PDF',
+                desc: 'Take photos of letters or receipts and save them cleanly as a PDF',
+                onClick: () => $('scanPdfBtn').click(),
+            },
+            {
+                icon: '🎙️',
+                title: 'Record a Voice Note',
+                desc: 'Save a quick spoken reminder or message',
+                onClick: () => $('voiceNoteBtn').click(),
+            },
+            {
+                icon: '📝',
+                title: 'Write a Simple Text Note',
+                desc: 'Create a plain text or recipe/note file right here',
+                onClick: () => $('newTextFileBtn').click(),
+            },
+            {
+                icon: '⚡',
+                title: 'Show All Advanced Tools',
+                desc: 'Switch to Full Power mode (Share Links, P2P Beam, Clipboard, Analytics, Grid View)',
+                onClick: () => applyUiMode('pro'),
+            },
+        ];
+
+        openDialog(
+            '🛠️ Helpful Tools — Easy & Free',
+            `<div class="tool-choice-grid">
+                ${tools.map((t, i) => `
+                    <button type="button" class="tool-choice-btn" data-tl="${i}">
+                        <span class="tool-choice-icon">${t.icon}</span>
+                        <div>
+                            <div class="tool-choice-title">${escapeHtml(t.title)}</div>
+                            <div class="tool-choice-desc">${escapeHtml(t.desc)}</div>
+                        </div>
+                    </button>
+                `).join('')}
+            </div>`,
+            [{ label: 'Close', onClick: (c) => c() }]
+        );
+        document.querySelectorAll('[data-tl]').forEach((b) => {
+            b.onclick = () => {
+                const idx = Number(b.dataset.tl);
+                closeDialog();
+                tools[idx]?.onClick();
+            };
+        });
+    }
+
     function buildItemActions(item, compact) {
         const actions = document.createElement('div');
         actions.className = compact ? 'grid-actions' : 'actions';
+
+        if (state.uiMode === 'simple' && !compact) {
+            if (item.is_dir) {
+                const openBtn = document.createElement('button');
+                openBtn.className = 'btn btn-sm btn-primary';
+                openBtn.textContent = (item.locked && !item.unlocked) ? '🔓 Unlock' : 'Open';
+                openBtn.onclick = () => openItem(item);
+                actions.appendChild(openBtn);
+            } else if (getExt(item.name) === 'tdenc') {
+                const decBtn = document.createElement('button');
+                decBtn.className = 'btn btn-sm btn-primary';
+                decBtn.textContent = '🔓 Open';
+                decBtn.onclick = () => openEncryptedDecryptDialog(item);
+                actions.appendChild(decBtn);
+            } else {
+                const viewBtn = document.createElement('button');
+                viewBtn.className = 'btn btn-sm';
+                viewBtn.textContent = 'View';
+                viewBtn.onclick = () => openPreview(item);
+                actions.appendChild(viewBtn);
+
+                const saveLink = document.createElement('a');
+                saveLink.className = 'btn btn-sm btn-primary';
+                saveLink.textContent = 'Save';
+                saveLink.href = fileUrl('download', item.path);
+                saveLink.setAttribute('download', item.name);
+                actions.appendChild(saveLink);
+            }
+            const moreBtn = document.createElement('button');
+            moreBtn.className = 'btn btn-sm';
+            moreBtn.textContent = 'More ▾';
+            moreBtn.title = 'See all easy actions for this item';
+            moreBtn.onclick = () => openItemActionsSheet(item);
+            actions.appendChild(moreBtn);
+            return actions;
+        }
 
         if (!item.is_dir) {
             if (getExt(item.name) === 'tdenc') {
@@ -1199,7 +1485,7 @@
 
     $('searchInput').addEventListener('input', (e) => {
         state.search = e.target.value;
-        if ($('globalSearchChk').checked || $('contentSearchChk').checked) {
+        if ($('globalSearchChk').checked || $('contentSearchChk').checked || state.uiMode === 'simple') {
             clearTimeout(searchTimer);
             searchTimer = setTimeout(fetchFiles, 260);
         } else {
@@ -2781,7 +3067,47 @@
     };
     $('openGuideBtn').onclick = () => window.DropManual?.openManual();
 
-    // Accent Dots & Celebration FX Toggle
+    // Simple vs All Tools Mode + Quick Simple Buttons
+    function applyUiMode(mode) {
+        state.uiMode = mode === 'pro' ? 'pro' : 'simple';
+        localStorage.setItem('td_ui_mode', state.uiMode);
+        document.body.dataset.ui = state.uiMode;
+        const isSimple = state.uiMode === 'simple';
+        if ($('uiModeBtn')) {
+            $('uiModeBtn').textContent = isSimple ? '⚡ Full Tools' : '✨ Easy View';
+            $('uiModeBtn').title = isSimple ? 'Show all advanced power tools' : 'Switch back to calm Easy View';
+        }
+        if ($('settingsModeToggleBtn')) {
+            $('settingsModeToggleBtn').textContent = isSimple ? 'Switch to Full Tools Mode' : 'Switch to Easy Simple Mode';
+        }
+        if ($('dropTitle')) {
+            $('dropTitle').textContent = isSimple ? 'Tap here to add photos or files' : 'Drop files or folders here to upload';
+        }
+        if ($('dropSubtitle')) {
+            $('dropSubtitle').textContent = isSimple
+                ? 'Or drag and drop files anywhere inside this box'
+                : 'or tap to select files (streaming queue + optional compression & AES-GCM encryption)';
+        }
+        if (isSimple && state.viewMode === 'grid') {
+            state.viewMode = 'list';
+        }
+        if (isSimple && ['notes', 'p2p', 'analytics', 'guests', 'shares'].includes(state.view)) {
+            state.view = 'files';
+            if (typeof syncTabsUI === 'function') syncTabsUI();
+        }
+        if (typeof renderItems === 'function') renderItems();
+    }
+
+    $('uiModeBtn')?.addEventListener('click', () => {
+        applyUiMode(state.uiMode === 'simple' ? 'pro' : 'simple');
+        showToast(state.uiMode === 'simple' ? '✨ Easy View enabled' : '⚡ Full Tools View enabled');
+    });
+    $('settingsModeToggleBtn')?.addEventListener('click', () => $('uiModeBtn')?.click());
+    $('simpleUploadBtn')?.addEventListener('click', () => $('fileInput').click());
+    $('simpleNewFolderBtn')?.addEventListener('click', () => $('newFolderBtn').click());
+    $('simpleToolsBtn')?.addEventListener('click', openHelpfulToolsMenu);
+
+    // Accent Dots & Celebration FX Toggle (topbar + settings)
     const syncAccentDots = () => {
         const cur = localStorage.getItem('td_accent') || 'sky';
         document.querySelectorAll('.accent-dot').forEach((d) => {
@@ -2791,10 +3117,13 @@
                 syncAccentDots();
             };
         });
-        const fxBtn = $('funFxBtn');
-        if (fxBtn) {
+        [$('funFxBtn'), $('settingsFunFxBtn')].forEach((fxBtn) => {
+            if (!fxBtn) return;
             const on = window.DropManual ? window.DropManual.getFunEnabled() : true;
-            fxBtn.style.opacity = on ? '1' : '0.4';
+            fxBtn.style.opacity = on ? '1' : '0.45';
+            if (fxBtn.id === 'settingsFunFxBtn') {
+                fxBtn.textContent = on ? '🎉 Celebration FX: ON' : '🎉 Celebration FX: OFF';
+            }
             fxBtn.title = on ? 'Celebration Confetti & Sounds: ON' : 'Celebration Confetti & Sounds: OFF';
             fxBtn.onclick = () => {
                 if (!window.DropManual) return;
@@ -2806,9 +3135,10 @@
                 }
                 syncAccentDots();
             };
-        }
+        });
     };
     syncAccentDots();
+    applyUiMode(state.uiMode);
 
     window.DropBridge = {
         authHeaders,
