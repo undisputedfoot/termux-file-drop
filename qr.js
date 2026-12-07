@@ -1,7 +1,7 @@
 /**
- * Lightweight zero-dependency QR Code SVG generator (Byte mode, ECC Level L, Versions 1-10).
+ * Lightweight zero-dependency QR Code SVG & Poster PNG generator (Byte mode, ECC Level L, Versions 1-10).
  */
-window.makeQrSvg = function makeQrSvg(text, sizePx = 180) {
+window.makeQrMatrix = function makeQrMatrix(text) {
     const utf8 = new TextEncoder().encode(text);
 
     // [version, totalCodewords, dataCodewords, ecPerBlock, blocksGroup1, dataPerG1, blocksGroup2, dataPerG2]
@@ -41,7 +41,7 @@ window.makeQrSvg = function makeQrSvg(text, sizePx = 180) {
         }
     }
     if (!spec) {
-        return `<div style="padding:12px;font-size:12px;color:var(--dim)">URL too long for QR</div>`;
+        return null;
     }
 
     const [ver, , dataCodewords, ecPerBlock, b1, d1, b2, d2] = spec;
@@ -283,16 +283,89 @@ window.makeQrSvg = function makeQrSvg(text, sizePx = 180) {
         }
     }
 
+    return bestMat;
+};
+
+window.makeQrSvg = function makeQrSvg(text, sizePx = 180) {
+    const mat = window.makeQrMatrix(text);
+    if (!mat) {
+        return `<div style="padding:12px;font-size:12px;color:var(--dim)">URL too long for QR</div>`;
+    }
+    const size = mat.length;
     const quiet = 2;
     const total = size + quiet * 2;
     let pathD = '';
     for (let r = 0; r < size; r++) {
         for (let c = 0; c < size; c++) {
-            if (bestMat[r][c]) {
+            if (mat[r][c]) {
                 pathD += `M${c + quiet},${r + quiet}h1v1h-1z`;
             }
         }
     }
-
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${sizePx}" height="${sizePx}" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges" style="background:#ffffff;border-radius:10px;display:block;margin:0 auto"><path d="${pathD}" fill="#000000"/></svg>`;
+};
+
+window.makeQrPosterDataUrl = function makeQrPosterDataUrl(url, title = 'Termux Drop', subtitle = 'Scan with phone camera') {
+    const mat = window.makeQrMatrix(url);
+    if (!mat) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = 520;
+    canvas.height = 660;
+    const ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = '#0b1120';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.roundRect(24, 24, 472, 612, 24);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = 'bold 26px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('⚡ Termux Drop', 260, 74);
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = 'bold 22px sans-serif';
+    const safeTitle = title.length > 32 ? title.slice(0, 29) + '...' : title;
+    ctx.fillText(safeTitle, 260, 114);
+
+    // White QR background
+    const qrBox = 340;
+    const qrX = (canvas.width - qrBox) / 2;
+    const qrY = 148;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.roundRect(qrX, qrY, qrBox, qrBox, 16);
+    ctx.fill();
+
+    const size = mat.length;
+    const quiet = 2;
+    const cell = Math.floor((qrBox - 24) / (size + quiet * 2));
+    const drawSize = cell * (size + quiet * 2);
+    const startX = qrX + (qrBox - drawSize) / 2;
+    const startY = qrY + (qrBox - drawSize) / 2;
+    ctx.fillStyle = '#000000';
+    for (let r = 0; r < size; r++) {
+        for (let c = 0; c < size; c++) {
+            if (mat[r][c]) {
+                ctx.fillRect(startX + (c + quiet) * cell, startY + (r + quiet) * cell, cell, cell);
+            }
+        }
+    }
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '16px sans-serif';
+    ctx.fillText(subtitle.slice(0, 46), 260, 530);
+
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = '14px monospace';
+    const shortUrl = url.length > 48 ? url.slice(0, 45) + '...' : url;
+    ctx.fillText(shortUrl, 260, 575);
+
+    return canvas.toDataURL('image/png');
 };

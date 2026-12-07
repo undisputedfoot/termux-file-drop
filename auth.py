@@ -67,7 +67,25 @@ class AccessManager:
 
     # --- Share Links ---
 
-    def create_share(self, target_path, share_type="file", ttl_hours=0, label=""):
+    @staticmethod
+    def sanitize_share(rec):
+        if not rec:
+            return None
+        clean = dict(rec)
+        clean["has_password"] = bool(clean.pop("password_hash", ""))
+        return clean
+
+    def create_share(
+        self,
+        target_path,
+        share_type="file",
+        ttl_hours=0,
+        label="",
+        alias="",
+        password="",
+        max_downloads=0,
+        burn_file=False,
+    ):
         """Create a persistent share token for a file, folder, or isolated guest space."""
         if share_type not in ("file", "folder", "guest"):
             raise ValueError("Invalid share type")
@@ -80,9 +98,18 @@ class AccessManager:
             scoped_target = clean_rel_path(target_path, allow_empty=False)
             slug = ""
 
-        token = secrets.token_urlsafe(12)
+        clean_alias = (alias or "").strip()
+        if clean_alias:
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{2,40}", clean_alias):
+                raise ValueError("Alias must be 2-40 letters, numbers, '-' or '_'")
+            token = clean_alias
+        else:
+            token = secrets.token_urlsafe(12)
+
         now = int(time.time())
         expires_at = (now + int(ttl_hours * 3600)) if ttl_hours and ttl_hours > 0 else 0
+        max_dl = max(0, int(max_downloads or 0))
+        pw = (password or "").strip()
 
         record = {
             "token": token,
@@ -92,12 +119,18 @@ class AccessManager:
             "space": slug,
             "created_at": now,
             "expires_at": expires_at,
+            "max_downloads": max_dl,
+            "downloads": 0,
+            "burn_file": bool(burn_file and share_type == "file" and max_dl > 0),
+            "password_hash": _hash_secret(pw) if pw else "",
         }
         with self._lock:
             shares = self._read_json(SHARES_META_PATH)
+            if clean_alias and token in shares:
+                raise ValueError("Custom short link already exists")
             shares[token] = record
             self._write_json(SHARES_META_PATH, shares)
-        return record
+        return self.sanitize_share(record)
 
     def list_shares(self):
         """List active share records (auto-pruning expired ones)."""
@@ -107,11 +140,12 @@ class AccessManager:
             active = {
                 tok: rec
                 for tok, rec in shares.items()
-                if not rec.get("expires_at") or rec["expires_at"] > now
+                if (not rec.get("expires_at") or rec["expires_at"] > now)
+                and (not rec.get("max_downloads") or rec.get("downloads", 0) < rec["max_downloads"])
             }
             if len(active) != len(shares):
                 self._write_json(SHARES_META_PATH, active)
-        items = list(active.values())
+        items = [self.sanitize_share(r) for r in active.values()]
         items.sort(key=lambda r: r.get("created_at", 0), reverse=True)
         return items
 
@@ -138,7 +172,34 @@ class AccessManager:
         if exp and int(time.time()) > exp:
             self.revoke_share(token)
             return None
+        max_dl = rec.get("max_downloads", 0)
+        if max_dl and rec.get("downloads", 0) >= max_dl:
+            self.revoke_share(token)
+            return None
         return rec
+
+    def record_share_download(self, token):
+        """Increment share download counter; revoke if max_downloads reached. Returns (exhausted, burn_file_path)."""
+        if not token:
+            return False, None
+        burn_path = None
+        exhausted = False
+        with self._lock:
+            shares = self._read_json(SHARES_META_PATH)
+            rec = shares.get(token)
+            if not rec:
+                return False, None
+            rec["downloads"] = rec.get("downloads", 0) + 1
+            max_dl = rec.get("max_downloads", 0)
+            if max_dl and rec["downloads"] >= max_dl:
+                exhausted = True
+                if rec.get("burn_file") and rec.get("type") == "file":
+                    burn_path = rec["path"]
+                del shares[token]
+            else:
+                shares[token] = rec
+            self._write_json(SHARES_META_PATH, shares)
+        return exhausted, burn_path
 
     # --- Guest Spaces ---
 
@@ -206,6 +267,7 @@ class AccessManager:
         self.storage.delete_item(join_rel("_guests", clean_slug))
         self.storage.delete_item(f"_drop_meta/notes_guest_{clean_slug}.json")
         self.storage.delete_item(f"_drop_meta/trash_guest_{clean_slug}.json")
+        self.storage.delete_item(f"_drop_meta/meta_guest_{clean_slug}.json")
         with self._lock:
             guests = self._read_json(GUESTS_META_PATH)
             if clean_slug in guests:
@@ -215,13 +277,36 @@ class AccessManager:
 
     # --- Request Authorization ---
 
+    def _extract_share_token(self, headers, query_params):
+        return (
+            headers.get("X-Share-Token")
+            or query_params.get("share", [""])[0]
+            or query_params.get("s", [""])[0]
+        ).strip()
+
+    def is_share_password_locked(self, headers, query_params):
+        """Return True if request carries a valid share token whose password is missing/wrong."""
+        tok = self._extract_share_token(headers, query_params)
+        if not tok:
+            return False
+        rec = self.get_share(tok)
+        if not rec or not rec.get("password_hash"):
+            return False
+        spw = (headers.get("X-Share-Password") or query_params.get("spw", [""])[0]).strip()
+        return not _verify_secret(spw, rec["password_hash"])
+
     def resolve_context(self, headers, query_params):
         """Determine caller identity and workspace scope from request headers/query."""
-        share_tok = (headers.get("X-Share-Token") or query_params.get("share", [""])[0]).strip()
+        share_tok = self._extract_share_token(headers, query_params)
         if share_tok:
             rec = self.get_share(share_tok)
             if not rec:
                 return None
+            if rec.get("password_hash"):
+                spw = (headers.get("X-Share-Password") or query_params.get("spw", [""])[0]).strip()
+                if not _verify_secret(spw, rec["password_hash"]):
+                    return None
+            clean_rec = self.sanitize_share(rec)
             if rec["type"] == "guest":
                 g_slug = rec.get("space") or rec["path"].split("/")[-1]
                 return {
@@ -230,7 +315,7 @@ class AccessManager:
                     "scope_prefix": rec["path"],
                     "space_key": f"guest_{g_slug}",
                     "space_name": rec.get("label") or rec.get("space") or "Guest Space",
-                    "share_info": rec,
+                    "share_info": clean_rec,
                 }
             return {
                 "role": "share",
@@ -238,7 +323,7 @@ class AccessManager:
                 "scope_prefix": rec["path"],
                 "space_key": f"share_{share_tok}",
                 "space_name": rec.get("label") or "Shared",
-                "share_info": rec,
+                "share_info": clean_rec,
             }
 
         guest_space = _slugify(

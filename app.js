@@ -1,16 +1,17 @@
 (() => {
     const qsParams = new URLSearchParams(window.location.search);
-    const urlShareToken = qsParams.get('share') || qsParams.get('guest') || '';
+    const urlShareToken = qsParams.get('share') || qsParams.get('s') || qsParams.get('guest') || '';
 
     const state = {
         accessPin: localStorage.getItem('drop_owner_pin') || '',
         guestSpace: localStorage.getItem('drop_guest_space') || '',
         guestPin: localStorage.getItem('drop_guest_pin') || '',
         shareToken: urlShareToken,
+        sharePassword: '',
         role: 'owner',
         readOnly: false,
         spaceName: 'My Files',
-        view: 'files', // 'files' | 'notes' | 'trash' | 'guests' | 'shares'
+        view: 'files', // 'files' | 'notes' | 'p2p' | 'analytics' | 'trash' | 'guests' | 'shares'
         viewMode: localStorage.getItem('drop_view_mode') || 'list',
         currentDir: '',
         items: [],
@@ -21,6 +22,8 @@
         uploading: false,
         previewFiles: [],
         previewIndex: -1,
+        encryptPassphrase: '',
+        sse: null,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -43,7 +46,7 @@
         $('installAppBtn').classList.add('hidden');
     };
 
-    // --- Theme ---
+    // --- Theme & View Mode ---
     const savedTheme = localStorage.getItem('drop_theme') || 'dark';
     document.documentElement.setAttribute('data-theme', savedTheme);
     function updateThemeBtn() {
@@ -58,7 +61,6 @@
         updateThemeBtn();
     });
 
-    // --- View Mode (List / Grid) ---
     function updateViewModeBtn() {
         $('viewModeBtn').textContent = state.viewMode === 'grid' ? '☰ List' : '⊞ Grid';
     }
@@ -70,7 +72,7 @@
         renderItems();
     };
 
-    // --- Toast (with optional Undo button) ---
+    // --- Helpers ---
     function showToast(msg, actionLabel = '', onAction = null) {
         const el = $('toast');
         el.innerHTML = '';
@@ -105,6 +107,7 @@
         const h = { ...extra };
         if (state.shareToken) {
             h['X-Share-Token'] = state.shareToken;
+            if (state.sharePassword) h['X-Share-Password'] = state.sharePassword;
         } else if (state.guestSpace && state.guestPin) {
             h['X-Guest-Space'] = state.guestSpace;
             h['X-Guest-Pin'] = state.guestPin;
@@ -119,6 +122,7 @@
         if (state.view === 'guests' && state.role === 'owner') p.set('view', 'guests');
         if (state.shareToken) {
             p.set('share', state.shareToken);
+            if (state.sharePassword) p.set('spw', state.sharePassword);
         } else if (state.guestSpace && state.guestPin) {
             p.set('guest_space', state.guestSpace);
             p.set('guest_pin', state.guestPin);
@@ -156,9 +160,18 @@
         return !item.is_dir && ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg'].includes(getExt(item.name));
     }
 
+    function isAudioFile(item) {
+        return !item.is_dir && ['mp3', 'wav', 'ogg', 'm4a', 'flac'].includes(getExt(item.name));
+    }
+
+    function isEditableText(name) {
+        return ['txt', 'md', 'py', 'js', 'html', 'css', 'json', 'sh', 'csv', 'log', 'xml', 'yml', 'yaml'].includes(getExt(name));
+    }
+
     function getIcon(item) {
         if (item.is_dir) return '📁';
         const ext = getExt(item.name);
+        if (ext === 'tdenc') return '🔐';
         if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg'].includes(ext)) return '🖼️';
         if (['mp4', 'mkv', 'webm', 'mov', 'm4v', 'avi'].includes(ext)) return '🎬';
         if (['mp3', 'wav', 'ogg', 'm4a', 'flac'].includes(ext)) return '🎵';
@@ -177,8 +190,15 @@
         return `${(bytes / 1073741824).toFixed(2)} GB`;
     }
 
+    function stampName(prefix, ext) {
+        const d = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${prefix}-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`;
+    }
+
     // --- Dialog & QR Helper ---
-    function openDialog(title, bodyHtml, buttons) {
+    function openDialog(title, bodyHtml, buttons, wide = false) {
+        $('dialogCard').classList.toggle('modal-sm', !wide);
         $('dialogTitle').textContent = title;
         $('dialogBody').innerHTML = bodyHtml;
         const footer = $('dialogFooter');
@@ -210,13 +230,24 @@
                 <div class="mono" style="max-width:100%;font-size:0.8rem;color:var(--dim)">${escapeHtml(url)}</div>
             </div>`,
             [
+                {
+                    label: '🖼️ Save Poster PNG',
+                    onClick: () => {
+                        const dataUrl = window.makeQrPosterDataUrl(url, label);
+                        if (!dataUrl) return;
+                        const a = document.createElement('a');
+                        a.href = dataUrl;
+                        a.download = 'termux-drop-qr-card.png';
+                        a.click();
+                    },
+                },
                 { label: 'Copy Link', className: 'btn btn-primary', onClick: () => copyText(url) },
                 { label: 'Close', onClick: (close) => close() },
             ]
         );
     }
 
-    // --- Storage Usage Pill ---
+    // --- Storage Pill ---
     function updateStoragePill(storage) {
         if (!storage) return;
         const wrap = $('storageBarWrap');
@@ -236,6 +267,35 @@
         }
     }
 
+    // --- Live SSE Sync ---
+    function connectLiveSync() {
+        if (state.sse) {
+            state.sse.close();
+            state.sse = null;
+        }
+        const q = authQueryParams();
+        const es = new EventSource(`/api/events${q ? '?' + q : ''}`);
+        state.sse = es;
+        es.addEventListener('connected', () => {
+            $('liveSyncBadge').classList.remove('hidden');
+        });
+        es.addEventListener('files_updated', () => {
+            if (state.view === 'files' || state.view === 'guests') fetchFiles();
+        });
+        es.addEventListener('notes_updated', () => {
+            if (state.view === 'notes') loadNotes();
+        });
+        es.addEventListener('trash_updated', () => {
+            if (state.view === 'trash') loadTrash();
+        });
+        es.addEventListener('activity_updated', () => {
+            if (state.view === 'analytics') loadAnalytics();
+        });
+        es.onerror = () => {
+            $('liveSyncBadge').classList.add('hidden');
+        };
+    }
+
     // --- Session & Auth ---
     async function initSession() {
         try {
@@ -244,8 +304,8 @@
             updateStoragePill(sess.storage);
 
             if (!sess.authorized) {
-                if (state.shareToken) {
-                    showToast('This share link is invalid or expired.');
+                if (state.shareToken && !sess.share_password_required) {
+                    showToast('This share link is invalid, expired, or burned.');
                     state.shareToken = '';
                 }
                 showAuthGate(sess);
@@ -270,12 +330,14 @@
             });
             $('inviteGuestBtn').classList.toggle('hidden', state.role !== 'owner');
             $('dropzone').classList.toggle('hidden', state.readOnly);
+            $('quickBar').classList.toggle('hidden', state.readOnly);
             $('newFolderBtn').classList.toggle('hidden', state.readOnly);
 
             if (state.readOnly) state.view = 'files';
             else if (state.role !== 'owner' && (state.view === 'guests' || state.view === 'shares')) state.view = 'files';
 
             syncTabsUI();
+            connectLiveSync();
             await loadCurrentView();
         } catch (err) {
             showToast('Unable to reach server');
@@ -283,13 +345,26 @@
     }
 
     function showAuthGate(sess) {
+        if (state.sse) { state.sse.close(); state.sse = null; }
+        $('liveSyncBadge').classList.add('hidden');
         $('appMain').classList.add('hidden');
         $('authGate').classList.remove('hidden');
-        $('ownerLoginPanel').classList.toggle('hidden', !sess.pin_required);
-        $('guestLoginPanel').classList.toggle('hidden', !sess.allow_guest_spaces);
+        const pwLocked = Boolean(sess.share_password_required);
+        $('sharePasswordPanel').classList.toggle('hidden', !pwLocked);
+        $('ownerLoginPanel').classList.toggle('hidden', pwLocked || !sess.pin_required);
+        $('guestLoginPanel').classList.toggle('hidden', pwLocked || !sess.allow_guest_spaces);
         $('workspaceBadge').textContent = 'Locked';
         $('switchSpaceBtn').classList.add('hidden');
     }
+
+    $('sharePwUnlockBtn').onclick = () => {
+        state.sharePassword = $('sharePwInput').value.trim();
+        if (!state.sharePassword) return showToast('Enter share password');
+        initSession();
+    };
+    $('sharePwInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') $('sharePwUnlockBtn').click();
+    });
 
     $('ownerUnlockBtn').onclick = async () => {
         const pin = $('ownerPinInput').value.trim();
@@ -311,7 +386,6 @@
         }
         initSession();
     };
-
     $('ownerPinInput').addEventListener('keydown', (e) => {
         if (e.key === 'Enter') $('ownerUnlockBtn').click();
     });
@@ -362,6 +436,8 @@
         });
         $('browserSection').classList.toggle('hidden', state.view !== 'files' && state.view !== 'guests');
         $('notesSection').classList.toggle('hidden', state.view !== 'notes');
+        $('p2pSection').classList.toggle('hidden', state.view !== 'p2p');
+        $('analyticsSection').classList.toggle('hidden', state.view !== 'analytics');
         $('trashSection').classList.toggle('hidden', state.view !== 'trash');
         $('sharesSection').classList.toggle('hidden', state.view !== 'shares');
     }
@@ -380,6 +456,8 @@
         if (state.view === 'shares') return loadShares();
         if (state.view === 'notes') return loadNotes();
         if (state.view === 'trash') return loadTrash();
+        if (state.view === 'analytics') return loadAnalytics();
+        if (state.view === 'p2p') return;
         return fetchFiles();
     }
 
@@ -475,6 +553,7 @@
         const q = state.search.trim().toLowerCase();
         const list = state.items.filter((it) => it.name.toLowerCase().includes(q));
         list.sort((a, b) => {
+            if (Boolean(a.starred) !== Boolean(b.starred)) return a.starred ? -1 : 1;
             if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
             switch (state.sortBy) {
                 case 'name-desc':
@@ -507,6 +586,9 @@
     function renderItems() {
         const list = getFilteredSortedItems();
         state.previewFiles = list.filter((i) => !i.is_dir);
+        $('playlistBtn').classList.toggle('hidden', !list.some(isAudioFile));
+        $('slideshowBtn').classList.toggle('hidden', !list.some(isImageFile));
+
         $('listSummary').textContent = `${list.length} item${list.length === 1 ? '' : 's'}`;
         const container = $('fileList');
         container.innerHTML = '';
@@ -541,10 +623,55 @@
         return chk;
     }
 
+    function makeStarButton(item) {
+        const btn = document.createElement('button');
+        btn.className = 'star-btn';
+        btn.textContent = item.starred ? '⭐' : '☆';
+        btn.title = item.starred ? 'Unpin / Unstar' : 'Pin to top';
+        btn.onclick = async () => {
+            const res = await fetch('/api/meta/star', {
+                method: 'POST',
+                headers: authHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ path: item.path, view: state.view }),
+            });
+            if (res.ok) fetchFiles();
+        };
+        return btn;
+    }
+
+    function buildMetaBadges(item) {
+        const wrap = document.createElement('div');
+        wrap.className = 'meta-badges';
+        if (item.downloads > 0) {
+            const b = document.createElement('span');
+            b.className = 'mini-badge';
+            b.textContent = `⬇ ${item.downloads}`;
+            wrap.appendChild(b);
+        }
+        const reacts = item.reactions || {};
+        Object.entries(reacts).forEach(([em, cnt]) => {
+            if (cnt > 0) {
+                const b = document.createElement('span');
+                b.className = 'mini-badge';
+                b.textContent = `${em} ${cnt}`;
+                wrap.appendChild(b);
+            }
+        });
+        if (item.comments && item.comments.length > 0) {
+            const b = document.createElement('span');
+            b.className = 'mini-badge';
+            b.textContent = `💬 ${item.comments.length}`;
+            wrap.appendChild(b);
+        }
+        return wrap;
+    }
+
     function openItem(item) {
         if (item.is_dir) {
             state.currentDir = item.path;
             fetchFiles();
+        } else if (getExt(item.name) === 'tdenc') {
+            openEncryptedDecryptDialog(item);
         } else {
             openPreview(item);
         }
@@ -573,12 +700,14 @@
 
         details.appendChild(nameBtn);
         details.appendChild(meta);
+        const badges = buildMetaBadges(item);
+        if (badges.childElementCount > 0) details.appendChild(badges);
 
-        const actions = buildItemActions(item, false);
         row.appendChild(makeCheckbox(item));
+        if (!state.readOnly) row.appendChild(makeStarButton(item));
         row.appendChild(icon);
         row.appendChild(details);
-        row.appendChild(actions);
+        row.appendChild(buildItemActions(item, false));
         return row;
     }
 
@@ -588,10 +717,16 @@
 
         const top = document.createElement('div');
         top.className = 'grid-top';
+        const left = document.createElement('div');
+        left.style.display = 'flex';
+        left.style.alignItems = 'center';
+        left.style.gap = '4px';
+        left.appendChild(makeCheckbox(item));
+        if (!state.readOnly) left.appendChild(makeStarButton(item));
         const sizeSpan = document.createElement('span');
         sizeSpan.className = 'file-meta';
         sizeSpan.textContent = item.size;
-        top.appendChild(makeCheckbox(item));
+        top.appendChild(left);
         top.appendChild(sizeSpan);
 
         const thumb = document.createElement('div');
@@ -625,20 +760,28 @@
         actions.className = compact ? 'grid-actions' : 'actions';
 
         if (!item.is_dir) {
-            if (!compact) {
-                const prevBtn = document.createElement('button');
-                prevBtn.className = 'btn btn-sm';
-                prevBtn.textContent = 'Preview';
-                prevBtn.onclick = () => openPreview(item);
-                actions.appendChild(prevBtn);
+            if (getExt(item.name) === 'tdenc') {
+                const decBtn = document.createElement('button');
+                decBtn.className = 'btn btn-sm btn-primary';
+                decBtn.textContent = compact ? '🔓' : '🔓 Decrypt';
+                decBtn.onclick = () => openEncryptedDecryptDialog(item);
+                actions.appendChild(decBtn);
+            } else {
+                if (!compact) {
+                    const prevBtn = document.createElement('button');
+                    prevBtn.className = 'btn btn-sm';
+                    prevBtn.textContent = 'Preview';
+                    prevBtn.onclick = () => openPreview(item);
+                    actions.appendChild(prevBtn);
+                }
+                const dlLink = document.createElement('a');
+                dlLink.className = 'btn btn-sm btn-primary';
+                dlLink.textContent = compact ? '⬇' : 'Download';
+                dlLink.title = 'Download';
+                dlLink.href = fileUrl('download', item.path);
+                dlLink.setAttribute('download', item.name);
+                actions.appendChild(dlLink);
             }
-            const dlLink = document.createElement('a');
-            dlLink.className = 'btn btn-sm btn-primary';
-            dlLink.textContent = compact ? '⬇' : 'Download';
-            dlLink.title = 'Download';
-            dlLink.href = fileUrl('download', item.path);
-            dlLink.setAttribute('download', item.name);
-            actions.appendChild(dlLink);
         } else {
             const openBtn = document.createElement('button');
             openBtn.className = 'btn btn-sm btn-primary';
@@ -678,25 +821,65 @@
         state.search = e.target.value;
         renderItems();
     });
-
     $('sortSelect').addEventListener('change', (e) => {
         state.sortBy = e.target.value;
         renderItems();
     });
-
     $('selectAllChk').addEventListener('change', (e) => {
         const visible = getFilteredSortedItems();
         if (e.target.checked) visible.forEach((i) => state.selected.add(i.path));
         else visible.forEach((i) => state.selected.delete(i.path));
         renderItems();
     });
-
     $('batchClearBtn').onclick = () => {
         state.selected.clear();
         renderItems();
     };
 
-    // --- Preview Modal with Next/Prev ---
+    // --- Decrypt .tdenc Dialog ---
+    function openEncryptedDecryptDialog(item) {
+        openDialog(
+            `🔓 Decrypt "${item.name}"`,
+            `<div class="stack">
+                <p style="font-size:0.84rem;color:var(--dim)">This file is end-to-end encrypted (AES-256-GCM). Decryption happens locally in your browser.</p>
+                <input type="password" id="decryptPassInput" class="input" placeholder="Enter decryption passphrase...">
+            </div>`,
+            [
+                { label: 'Cancel', onClick: (close) => close() },
+                {
+                    label: 'Decrypt & Download',
+                    className: 'btn btn-primary',
+                    onClick: async (close) => {
+                        const pw = $('decryptPassInput').value;
+                        if (!pw) return showToast('Enter passphrase');
+                        try {
+                            showToast('Decrypting...');
+                            const res = await fetch(fileUrl('download', item.path));
+                            const buf = await res.arrayBuffer();
+                            const plain = await window.decryptBytesWithPassphrase(buf, pw);
+                            const origName = item.name.replace(/\.tdenc$/i, '') || 'decrypted.bin';
+                            const blob = new Blob([plain]);
+                            const u = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = u;
+                            a.download = origName;
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            URL.revokeObjectURL(u);
+                            close();
+                            showToast(`Decrypted "${origName}"!`);
+                        } catch (err) {
+                            showToast('Wrong passphrase or corrupted file');
+                        }
+                    },
+                },
+            ]
+        );
+        setTimeout(() => $('decryptPassInput')?.focus(), 50);
+    }
+
+    // --- Preview Modal with Markdown Render, Live Editor, Reactions & Comments ---
     async function openPreview(item) {
         state.previewIndex = state.previewFiles.findIndex((f) => f.path === item.path);
         $('prevPreviewBtn').disabled = state.previewIndex <= 0;
@@ -708,6 +891,7 @@
         $('previewTitle').textContent = item.name;
         $('previewDownloadBtn').href = dlUrl;
         $('previewDownloadBtn').setAttribute('download', item.name);
+        $('editFileBtn').classList.add('hidden');
 
         const body = $('previewBody');
         body.innerHTML = '';
@@ -737,24 +921,174 @@
             frame.className = 'preview-frame';
             frame.src = previewUrl;
             body.appendChild(frame);
-        } else if (['txt', 'md', 'py', 'js', 'html', 'css', 'json', 'sh', 'csv', 'log', 'xml', 'yml', 'yaml'].includes(ext)) {
-            const pre = document.createElement('pre');
-            pre.className = 'preview-code';
-            pre.textContent = 'Loading preview...';
-            body.appendChild(pre);
+        } else if (isEditableText(item.name)) {
+            const viewer = document.createElement('div');
+            viewer.innerHTML = '<div class="empty-state">Loading...</div>';
+            body.appendChild(viewer);
             try {
                 const res = await fetch(previewUrl);
                 const text = await res.text();
-                pre.textContent = text.slice(0, 200000);
-            } catch (err) {
-                pre.textContent = 'Unable to load text preview.';
+                if (ext === 'md' && window.renderMarkdownSafe) {
+                    viewer.className = 'md-body';
+                    viewer.innerHTML = window.renderMarkdownSafe(text.slice(0, 200000));
+                } else {
+                    const pre = document.createElement('pre');
+                    pre.className = 'preview-code';
+                    pre.textContent = text.slice(0, 200000);
+                    viewer.innerHTML = '';
+                    viewer.appendChild(pre);
+                }
+                if (!state.readOnly) {
+                    $('editFileBtn').classList.remove('hidden');
+                    $('editFileBtn').onclick = () => openTextEditor(item.path, text, () => openPreview(item));
+                }
+            } catch {
+                viewer.textContent = 'Unable to load text preview.';
             }
         } else {
             body.innerHTML = `<div class="empty-state">Preview is not supported for <b>.${escapeHtml(ext)}</b> files. Use Download below!</div>`;
         }
 
+        renderPreviewCollab(item);
         $('previewModal').classList.remove('hidden');
     }
+
+    function renderPreviewCollab(item) {
+        const extra = $('previewExtra');
+        extra.innerHTML = '';
+
+        const reactBar = document.createElement('div');
+        reactBar.className = 'react-bar';
+        const reacts = item.reactions || {};
+        ['🔥', '✅', '❤️', '👍', '🎉'].forEach((em) => {
+            const btn = document.createElement('button');
+            btn.className = 'btn btn-sm';
+            const cnt = reacts[em] || 0;
+            btn.textContent = cnt > 0 ? `${em} ${cnt}` : em;
+            btn.onclick = async () => {
+                const res = await fetch('/api/meta/react', {
+                    method: 'POST',
+                    headers: authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ path: item.path, emoji: em, view: state.view }),
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    item.reactions = data.reactions;
+                    renderPreviewCollab(item);
+                    fetchFiles();
+                }
+            };
+            reactBar.appendChild(btn);
+        });
+        extra.appendChild(reactBar);
+
+        const cBox = document.createElement('div');
+        cBox.className = 'comments-box';
+        const cList = document.createElement('div');
+        const comments = item.comments || [];
+        if (comments.length === 0) {
+            cList.innerHTML = '<div style="font-size:0.8rem;color:var(--dim)">No comments yet.</div>';
+        } else {
+            comments.forEach((c) => {
+                const row = document.createElement('div');
+                row.className = 'comment-item';
+                row.innerHTML = `<b>${escapeHtml(c.author)}:</b> ${escapeHtml(c.text)}`;
+                cList.appendChild(row);
+            });
+        }
+        const form = document.createElement('div');
+        form.style.display = 'flex';
+        form.style.gap = '6px';
+        form.style.marginTop = '8px';
+        form.innerHTML = `
+            <input type="text" id="commentTextIn" class="input" style="flex:1" placeholder="Add a comment...">
+            <button class="btn btn-sm btn-primary" id="commentSendBtn">Post</button>
+        `;
+        cBox.appendChild(cList);
+        cBox.appendChild(form);
+        extra.appendChild(cBox);
+
+        $('commentSendBtn').onclick = async () => {
+            const text = $('commentTextIn').value.trim();
+            if (!text) return;
+            const res = await fetch('/api/meta/comment', {
+                method: 'POST',
+                headers: authHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ path: item.path, text, view: state.view }),
+            });
+            if (res.ok) {
+                const data = await res.json();
+                item.comments = item.comments || [];
+                item.comments.push(data.comment);
+                renderPreviewCollab(item);
+                fetchFiles();
+            }
+        };
+    }
+
+    function openTextEditor(targetPath, initialContent, onSaved) {
+        openDialog(
+            `✏️ Edit ${targetPath}`,
+            `<textarea id="editorArea" class="input mono" rows="14" style="width:100%;white-space:pre">${escapeHtml(initialContent)}</textarea>`,
+            [
+                { label: 'Cancel', onClick: (close) => close() },
+                {
+                    label: '💾 Save File',
+                    className: 'btn btn-primary',
+                    onClick: async (close) => {
+                        const text = $('editorArea').value;
+                        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+                        const params = new URLSearchParams({ path: targetPath, view: state.view });
+                        const res = await fetch(`/api/upload-raw?${params}`, {
+                            method: 'PUT',
+                            headers: authHeaders({ 'Content-Type': 'application/octet-stream' }),
+                            body: blob,
+                        });
+                        if (!res.ok) return showToast('Save failed');
+                        close();
+                        showToast('File saved!');
+                        await fetchFiles();
+                        if (onSaved) onSaved();
+                    },
+                },
+            ],
+            true
+        );
+    }
+
+    $('newTextFileBtn').onclick = () => {
+        openDialog(
+            '📝 Create New Text / Markdown File',
+            `<div class="stack">
+                <input type="text" id="newTextName" class="input" value="note.md" placeholder="Filename (e.g. readme.md, todo.txt)">
+                <textarea id="newTextBody" class="input mono" rows="8" placeholder="# Heading&#10;Write your text or Markdown here..."></textarea>
+            </div>`,
+            [
+                { label: 'Cancel', onClick: (close) => close() },
+                {
+                    label: 'Create & Save',
+                    className: 'btn btn-primary',
+                    onClick: async (close) => {
+                        const fname = $('newTextName').value.trim();
+                        if (!fname) return showToast('Enter filename');
+                        const targetPath = state.currentDir ? `${state.currentDir}/${fname}` : fname;
+                        const blob = new Blob([$('newTextBody').value], { type: 'text/plain;charset=utf-8' });
+                        const params = new URLSearchParams({ path: targetPath, view: state.view });
+                        const res = await fetch(`/api/upload-raw?${params}`, {
+                            method: 'PUT',
+                            headers: authHeaders({ 'Content-Type': 'application/octet-stream' }),
+                            body: blob,
+                        });
+                        if (!res.ok) return showToast('Could not save file');
+                        close();
+                        showToast(`Saved "${fname}"!`);
+                        fetchFiles();
+                    },
+                },
+            ],
+            true
+        );
+    };
 
     $('prevPreviewBtn').onclick = () => {
         if (state.previewIndex > 0) openPreview(state.previewFiles[state.previewIndex - 1]);
@@ -764,9 +1098,9 @@
             openPreview(state.previewFiles[state.previewIndex + 1]);
         }
     };
-
     function closePreview() {
         $('previewBody').innerHTML = '';
+        $('previewExtra').innerHTML = '';
         $('previewModal').classList.add('hidden');
     }
     $('closePreviewBtn').onclick = closePreview;
@@ -775,10 +1109,226 @@
     });
     document.addEventListener('keydown', (e) => {
         if ($('previewModal').classList.contains('hidden')) return;
+        if (e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
         if (e.key === 'ArrowLeft') $('prevPreviewBtn').click();
         if (e.key === 'ArrowRight') $('nextPreviewBtn').click();
         if (e.key === 'Escape') closePreview();
     });
+
+    // --- Audio Playlist & Photo Slideshow ---
+    $('playlistBtn').onclick = () => {
+        const tracks = getFilteredSortedItems().filter(isAudioFile);
+        if (!tracks.length) return;
+        let idx = 0;
+        let shuffle = false;
+        openDialog(
+            '🎵 Folder Audio Playlist',
+            `<div class="stack">
+                <div id="plTrackTitle" style="font-weight:600"></div>
+                <audio id="plAudio" controls autoplay style="width:100%"></audio>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <button class="btn btn-sm" id="plPrev">◀ Prev</button>
+                    <button class="btn btn-sm" id="plNext">Next ▶</button>
+                    <button class="btn btn-sm" id="plShuffle">🔀 Shuffle: Off</button>
+                </div>
+                <div id="plList" style="max-height:180px;overflow:auto"></div>
+            </div>`,
+            [{ label: 'Close', onClick: (close) => { $('plAudio')?.pause(); close(); } }],
+            true
+        );
+
+        const playAt = (i) => {
+            idx = (i + tracks.length) % tracks.length;
+            const tr = tracks[idx];
+            $('plTrackTitle').textContent = `${idx + 1}/${tracks.length}: ${tr.name}`;
+            $('plAudio').src = fileUrl('preview', tr.path);
+            $('plAudio').play().catch(() => {});
+        };
+        $('plPrev').onclick = () => playAt(idx - 1);
+        $('plNext').onclick = () => playAt(shuffle ? Math.floor(Math.random() * tracks.length) : idx + 1);
+        $('plShuffle').onclick = () => {
+            shuffle = !shuffle;
+            $('plShuffle').textContent = `🔀 Shuffle: ${shuffle ? 'On' : 'Off'}`;
+        };
+        $('plAudio').onended = () => $('plNext').click();
+        const plList = $('plList');
+        tracks.forEach((tr, i) => {
+            const b = document.createElement('button');
+            b.className = 'file-name';
+            b.style.padding = '5px 0';
+            b.textContent = `${i + 1}. ${tr.name}`;
+            b.onclick = () => playAt(i);
+            plList.appendChild(b);
+        });
+        playAt(0);
+    };
+
+    $('slideshowBtn').onclick = () => {
+        const pics = getFilteredSortedItems().filter(isImageFile);
+        if (!pics.length) return;
+        let idx = 0;
+        let timer = null;
+        openDialog(
+            '🖼️ Photo Slideshow',
+            `<div class="stack" style="align-items:center">
+                <div id="ssCaption" style="font-size:0.9rem;font-weight:600"></div>
+                <img id="ssImg" class="preview-media" style="max-height:55vh">
+                <div style="display:flex;gap:8px">
+                    <button class="btn btn-sm" id="ssPrev">◀ Prev</button>
+                    <button class="btn btn-sm btn-primary" id="ssPlay">⏸ Pause</button>
+                    <button class="btn btn-sm" id="ssNext">Next ▶</button>
+                </div>
+            </div>`,
+            [{ label: 'Close', onClick: (close) => { clearInterval(timer); close(); } }],
+            true
+        );
+        const showAt = (i) => {
+            idx = (i + pics.length) % pics.length;
+            $('ssCaption').textContent = `${idx + 1}/${pics.length}: ${pics[idx].name}`;
+            $('ssImg').src = fileUrl('preview', pics[idx].path);
+        };
+        const togglePlay = () => {
+            if (timer) {
+                clearInterval(timer);
+                timer = null;
+                $('ssPlay').textContent = '▶ Play';
+            } else {
+                timer = setInterval(() => showAt(idx + 1), 3500);
+                $('ssPlay').textContent = '⏸ Pause';
+            }
+        };
+        $('ssPrev').onclick = () => showAt(idx - 1);
+        $('ssNext').onclick = () => showAt(idx + 1);
+        $('ssPlay').onclick = togglePlay;
+        showAt(0);
+        timer = setInterval(() => showAt(idx + 1), 3500);
+    };
+
+    // --- Voice Note Recorder & Scan to PDF ---
+    $('voiceNoteBtn').onclick = async () => {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            return showToast('Microphone recording requires HTTPS or localhost');
+        }
+        let stream = null;
+        let recorder = null;
+        let chunks = [];
+        let blob = null;
+        let sec = 0;
+        let tick = null;
+
+        openDialog(
+            '🎙️ Record Voice Note',
+            `<div class="stack" style="text-align:center">
+                <div id="vnStatus" style="font-size:1.1rem;font-weight:700">Ready (00:00)</div>
+                <audio id="vnPlayback" controls class="hidden" style="width:100%"></audio>
+                <div style="display:flex;gap:8px;justify-content:center">
+                    <button class="btn btn-primary" id="vnStartBtn">● Start Recording</button>
+                    <button class="btn btn-danger hidden" id="vnStopBtn">■ Stop</button>
+                </div>
+            </div>`,
+            [
+                {
+                    label: 'Cancel',
+                    onClick: (close) => {
+                        clearInterval(tick);
+                        stream?.getTracks().forEach((t) => t.stop());
+                        close();
+                    },
+                },
+                {
+                    label: '⬆️ Upload Voice Note',
+                    className: 'btn btn-primary',
+                    onClick: (close) => {
+                        if (!blob) return showToast('Record a voice note first');
+                        const ext = blob.type.includes('mp4') ? 'm4a' : 'webm';
+                        const f = new File([blob], stampName('voice', ext), { type: blob.type });
+                        enqueueFiles([{ file: f, relPath: f.name }]);
+                        stream?.getTracks().forEach((t) => t.stop());
+                        close();
+                    },
+                },
+            ]
+        );
+
+        $('vnStartBtn').onclick = async () => {
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                chunks = [];
+                blob = null;
+                sec = 0;
+                recorder = new MediaRecorder(stream);
+                recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+                recorder.onstop = () => {
+                    blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+                    $('vnPlayback').src = URL.createObjectURL(blob);
+                    $('vnPlayback').classList.remove('hidden');
+                    $('vnStatus').textContent = `Recorded (${formatBytes(blob.size)})`;
+                };
+                recorder.start();
+                $('vnStartBtn').classList.add('hidden');
+                $('vnStopBtn').classList.remove('hidden');
+                tick = setInterval(() => {
+                    sec++;
+                    const m = String(Math.floor(sec / 60)).padStart(2, '0');
+                    const s = String(sec % 60).padStart(2, '0');
+                    $('vnStatus').textContent = `🔴 Recording ${m}:${s}`;
+                }, 1000);
+            } catch {
+                showToast('Microphone permission denied');
+            }
+        };
+        $('vnStopBtn').onclick = () => {
+            clearInterval(tick);
+            recorder?.stop();
+            stream?.getTracks().forEach((t) => t.stop());
+            $('vnStopBtn').classList.add('hidden');
+            $('vnStartBtn').classList.remove('hidden');
+            $('vnStartBtn').textContent = '↻ Re-record';
+        };
+    };
+
+    $('scanPdfBtn').onclick = () => $('scanPdfInput').click();
+    $('scanPdfInput').onchange = async () => {
+        const files = Array.from($('scanPdfInput').files || []);
+        $('scanPdfInput').value = '';
+        if (!files.length) return;
+        try {
+            showToast(`Converting ${files.length} image(s) to PDF...`);
+            const pdfBlob = await window.imagesToPdfBlob(files);
+            const pdfFile = new File([pdfBlob], stampName('scan', 'pdf'), { type: 'application/pdf' });
+            enqueueFiles([{ file: pdfFile, relPath: pdfFile.name }]);
+        } catch (err) {
+            showToast(err.message || 'Scan to PDF failed');
+        }
+    };
+
+    $('encryptUploadChk').onchange = (e) => {
+        if (!e.target.checked) {
+            state.encryptPassphrase = '';
+            return;
+        }
+        openDialog(
+            '🔒 Set Upload Encryption Passphrase',
+            `<div class="stack">
+                <p style="font-size:0.84rem;color:var(--dim)">Files will be AES-256-GCM encrypted in your browser before uploading. Keep this passphrase safe—it cannot be recovered!</p>
+                <input type="password" id="encPassInput" class="input" placeholder="Passphrase (4+ chars)...">
+            </div>`,
+            [
+                { label: 'Cancel', onClick: (close) => { e.target.checked = false; close(); } },
+                {
+                    label: 'Enable Encryption',
+                    className: 'btn btn-primary',
+                    onClick: (close) => {
+                        const pw = $('encPassInput').value;
+                        if (pw.length < 4) return showToast('Use at least 4 characters');
+                        state.encryptPassphrase = pw;
+                        close();
+                        showToast('Zero-knowledge encryption enabled for uploads');
+                    },
+                },
+            ]
+        );
+    };
 
     // --- Folder / Rename / Move / Trash Delete + Undo ---
     $('newFolderBtn').onclick = () => {
@@ -883,7 +1433,6 @@
 
     async function executeDelete(paths, labelText) {
         if (state.view === 'guests' && !state.currentDir) {
-            // Deleting an entire guest space is permanent — ask confirmation first
             openDialog(
                 '🗑️ Delete Guest Space',
                 `<p style="font-size:0.9rem;line-height:1.5">Permanently delete guest space <b>${escapeHtml(labelText)}</b> and all its files?</p>`,
@@ -959,7 +1508,7 @@
             a.click();
             a.remove();
             URL.revokeObjectURL(url);
-        } catch (err) {
+        } catch {
             showToast('Error creating ZIP');
         }
     };
@@ -1023,6 +1572,94 @@
         showToast('Saved to Clipboard Drop!');
         loadNotes();
     };
+
+    // --- Direct P2P WebRTC ---
+    $('p2pSendBtn').onclick = async () => {
+        const file = $('p2pFileInput').files[0];
+        if (!file) return showToast('Select a file to beam');
+        $('p2pSendBarWrap').classList.remove('hidden');
+        $('p2pSendBar').style.width = '0%';
+        try {
+            await window.P2PTransfer.sendFile(
+                file,
+                (msg, code) => {
+                    $('p2pSendStatus').textContent = msg;
+                    if (code) {
+                        $('p2pSendCodeBox').textContent = code;
+                        $('p2pSendCodeBox').classList.remove('hidden');
+                    }
+                },
+                (pct) => { $('p2pSendBar').style.width = `${pct}%`; }
+            );
+        } catch (err) {
+            $('p2pSendStatus').textContent = 'P2P error: ' + err.message;
+        }
+    };
+
+    $('p2pReceiveBtn').onclick = async () => {
+        const code = $('p2pJoinInput').value.trim();
+        if (!code) return showToast('Enter room code');
+        $('p2pRecvBarWrap').classList.remove('hidden');
+        $('p2pRecvBar').style.width = '0%';
+        try {
+            await window.P2PTransfer.receiveFile(
+                code,
+                (msg) => { $('p2pRecvStatus').textContent = msg; },
+                (pct) => { $('p2pRecvBar').style.width = `${pct}%`; },
+                (blob, filename) => {
+                    const u = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = u;
+                    a.download = filename;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(u);
+                    showToast(`Received "${filename}" via P2P!`);
+                }
+            );
+        } catch (err) {
+            $('p2pRecvStatus').textContent = 'P2P error: ' + err.message;
+        }
+    };
+
+    // --- Analytics & Activity ---
+    async function loadAnalytics() {
+        const res = await fetch('/api/analytics', { headers: authHeaders() });
+        const data = await res.json();
+        const bd = data.breakdown;
+        const box = $('breakdownBox');
+        if (!bd || bd.total_files === 0) {
+            box.innerHTML = '<div class="empty-state">Upload files to see storage analytics.</div>';
+        } else {
+            box.innerHTML = `<div style="font-size:0.85rem;color:var(--dim);margin-bottom:10px">${bd.total_files} files • ${bd.total_size} total</div>`;
+            bd.categories.forEach((c) => {
+                const row = document.createElement('div');
+                row.className = 'stat-row';
+                row.innerHTML = `
+                    <span class="stat-label">${escapeHtml(c.category)}</span>
+                    <div class="stat-bar-bg"><div class="stat-bar-fill" style="width:${c.percent}%"></div></div>
+                    <span class="stat-val">${escapeHtml(c.size)} (${c.count})</span>
+                `;
+                box.appendChild(row);
+            });
+        }
+        const actBox = $('activityBox');
+        const acts = data.activity || [];
+        if (!acts.length) {
+            actBox.innerHTML = '<div class="empty-state">No activity recorded yet.</div>';
+        } else {
+            actBox.innerHTML = '';
+            acts.forEach((a) => {
+                const r = document.createElement('div');
+                r.className = 'comment-item';
+                const dt = new Date(a.ts * 1000).toLocaleTimeString();
+                r.innerHTML = `<b>${escapeHtml(a.actor)}</b> ${escapeHtml(a.action)} <span class="mono">${escapeHtml(a.target)}</span> <span style="color:var(--dim);float:right">${escapeHtml(dt)}</span>`;
+                actBox.appendChild(r);
+            });
+        }
+    }
+    $('refreshAnalyticsBtn').onclick = loadAnalytics;
 
     // --- Trash Bin ---
     async function loadTrash() {
@@ -1103,20 +1740,41 @@
         );
     };
 
-    // --- Share Links & Friend Invites (with QR!) ---
+    // --- Share Links & Burn-After-Reading + Poster QR ---
     function openShareDialog(targetPath, type, defaultLabel) {
         const title = type === 'guest' ? '👥 Create Friend Upload Space Link' : `🔗 Share "${defaultLabel}"`;
+        const burnHtml = type === 'file'
+            ? `<label class="toggle-label"><input type="checkbox" id="shareBurnFileChk"> 💣 Self-destruct file itself after max downloads</label>`
+            : '';
         openDialog(
             title,
             `<div class="stack">
                 <label style="font-size:0.82rem;color:var(--dim)">${type === 'guest' ? 'Friend / Space Name:' : 'Label:'}</label>
                 <input type="text" id="shareLabelInput" class="input" value="${escapeHtml(defaultLabel || '')}" placeholder="e.g. john-uploads">
-                <label style="font-size:0.82rem;color:var(--dim)">Expires after:</label>
-                <select id="shareTtlSelect" class="select">
-                    <option value="24">24 hours</option>
-                    <option value="168">7 days</option>
-                    <option value="0">Never</option>
-                </select>
+                <label style="font-size:0.82rem;color:var(--dim)">Custom Short Link Alias (optional):</label>
+                <input type="text" id="shareAliasInput" class="input" placeholder="e.g. exam-notes (creates /?s=exam-notes)">
+                <label style="font-size:0.82rem;color:var(--dim)">Link Password (optional):</label>
+                <input type="password" id="sharePasswordInput" class="input" placeholder="Leave blank for open link">
+                <div style="display:flex;gap:8px">
+                    <div class="stack" style="flex:1">
+                        <label style="font-size:0.82rem;color:var(--dim)">Expires after:</label>
+                        <select id="shareTtlSelect" class="select">
+                            <option value="24">24 hours</option>
+                            <option value="168">7 days</option>
+                            <option value="0">Never</option>
+                        </select>
+                    </div>
+                    <div class="stack" style="flex:1">
+                        <label style="font-size:0.82rem;color:var(--dim)">Max Downloads:</label>
+                        <select id="shareMaxDlSelect" class="select">
+                            <option value="0">Unlimited</option>
+                            <option value="1">1 (Burn After Reading)</option>
+                            <option value="5">5 downloads</option>
+                            <option value="10">10 downloads</option>
+                        </select>
+                    </div>
+                </div>
+                ${burnHtml}
                 <div id="shareResultBox" class="hidden"></div>
             </div>`,
             [
@@ -1126,23 +1784,42 @@
                     className: 'btn btn-primary',
                     onClick: async () => {
                         const label = $('shareLabelInput').value.trim();
+                        const alias = $('shareAliasInput').value.trim();
+                        const password = $('sharePasswordInput').value.trim();
                         const ttl_hours = Number($('shareTtlSelect').value);
+                        const max_downloads = Number($('shareMaxDlSelect').value);
+                        const burn_file = Boolean($('shareBurnFileChk')?.checked);
                         const res = await fetch('/api/shares', {
                             method: 'POST',
                             headers: authHeaders({ 'Content-Type': 'application/json' }),
-                            body: JSON.stringify({ path: targetPath, type, ttl_hours, label }),
+                            body: JSON.stringify({ path: targetPath, type, ttl_hours, label, alias, password, max_downloads, burn_file }),
                         });
                         const data = await res.json();
                         if (!res.ok) return showToast(data.error || 'Could not create link');
-                        const link = `${window.location.origin}/?share=${encodeURIComponent(data.share.token)}`;
+                        const paramKey = alias ? 's' : 'share';
+                        const link = `${window.location.origin}/?${paramKey}=${encodeURIComponent(data.share.token)}`;
                         const box = $('shareResultBox');
                         box.classList.remove('hidden');
                         const qrSvg = window.makeQrSvg ? window.makeQrSvg(link, 168) : '';
                         box.innerHTML = `
                             <div style="margin:8px 0">${qrSvg}</div>
-                            <div class="local-url-row"><span class="mono">${escapeHtml(link)}</span><button class="btn btn-sm btn-primary" id="copyShareBtn">Copy</button></div>
+                            <div class="local-url-row">
+                                <span class="mono">${escapeHtml(link)}</span>
+                                <div style="display:flex;gap:4px">
+                                    <button class="btn btn-sm" id="posterShareBtn">🖼️ Poster</button>
+                                    <button class="btn btn-sm btn-primary" id="copyShareBtn">Copy</button>
+                                </div>
+                            </div>
                         `;
                         $('copyShareBtn').onclick = () => copyText(link);
+                        $('posterShareBtn').onclick = () => {
+                            const urlPng = window.makeQrPosterDataUrl(link, label || defaultLabel || 'Shared Link', max_downloads === 1 ? 'One-Time Burn Link' : 'Scan with Phone Camera');
+                            if (!urlPng) return;
+                            const a = document.createElement('a');
+                            a.href = urlPng;
+                            a.download = 'share-qr-poster.png';
+                            a.click();
+                        };
                         copyText(link);
                     },
                 },
@@ -1164,15 +1841,17 @@
         }
         container.innerHTML = '';
         shares.forEach((s) => {
-            const link = `${window.location.origin}/?share=${encodeURIComponent(s.token)}`;
+            const link = `${window.location.origin}/?s=${encodeURIComponent(s.token)}`;
             const expText = s.expires_at ? `Expires: ${new Date(s.expires_at * 1000).toLocaleString()}` : 'Never expires';
+            const dlText = s.max_downloads ? `${s.downloads || 0}/${s.max_downloads} downloads` : `${s.downloads || 0} downloads`;
+            const pwTag = s.has_password ? ' 🔐' : '';
             const row = document.createElement('div');
             row.className = 'file-item';
             row.innerHTML = `
                 <span class="file-icon">${s.type === 'guest' ? '👥' : (s.type === 'folder' ? '📁' : '📄')}</span>
                 <div class="file-details">
-                    <div class="file-name">${escapeHtml(s.label)} (${escapeHtml(s.type)})</div>
-                    <div class="file-meta">${escapeHtml(s.path)} • ${escapeHtml(expText)}</div>
+                    <div class="file-name">${escapeHtml(s.label)} (${escapeHtml(s.type)})${pwTag}</div>
+                    <div class="file-meta">${escapeHtml(s.path)} • ${escapeHtml(dlText)} • ${escapeHtml(expText)}</div>
                 </div>
             `;
             const acts = document.createElement('div');
@@ -1180,7 +1859,7 @@
             const qrBtn = document.createElement('button');
             qrBtn.className = 'btn btn-sm';
             qrBtn.textContent = 'QR';
-            qrBtn.onclick = () => showQrDialog(link, `QR: ${s.label}`);
+            qrBtn.onclick = () => showQrDialog(link, s.label);
             const cp = document.createElement('button');
             cp.className = 'btn btn-sm btn-primary';
             cp.textContent = 'Copy Link';
@@ -1201,7 +1880,7 @@
         });
     }
 
-    // --- Streaming Upload Queue ---
+    // --- Streaming Upload Queue + Compression + Encryption + Duplicate Detector ---
     const dropzone = $('dropzone');
     dropzone.addEventListener('click', () => $('fileInput').click());
     dropzone.addEventListener('dragover', (e) => {
@@ -1259,9 +1938,52 @@
         });
     }
 
-    function enqueueFiles(list) {
+    async function enqueueFiles(list) {
         if (!list.length) return;
-        list.forEach(({ file, relPath }) => {
+        const existingNames = new Set(state.items.map((it) => it.name.toLowerCase()));
+        const dups = list.filter(({ relPath }) => !relPath.includes('/') && existingNames.has(relPath.toLowerCase()));
+
+        let dupMode = 'overwrite';
+        if (dups.length > 0) {
+            dupMode = await new Promise((resolve) => {
+                openDialog(
+                    '⚠️ Duplicate File Detected',
+                    `<p style="font-size:0.9rem;line-height:1.5"><b>${escapeHtml(dups.map((d) => d.relPath).join(', '))}</b> already exists in this folder. What would you like to do?</p>`,
+                    [
+                        { label: 'Skip Duplicates', onClick: (close) => { close(); resolve('skip'); } },
+                        { label: 'Keep Both (Rename)', onClick: (close) => { close(); resolve('rename'); } },
+                        { label: 'Overwrite', className: 'btn btn-primary', onClick: (close) => { close(); resolve('overwrite'); } },
+                    ]
+                );
+            });
+        }
+
+        const compress = $('compressImgChk').checked;
+        const encrypt = $('encryptUploadChk').checked && state.encryptPassphrase;
+
+        for (const entry of list) {
+            let file = entry.file;
+            let relPath = entry.relPath;
+            if (!relPath.includes('/') && existingNames.has(relPath.toLowerCase())) {
+                if (dupMode === 'skip') continue;
+                if (dupMode === 'rename') {
+                    const dot = relPath.lastIndexOf('.');
+                    const tag = Math.random().toString(36).slice(2, 6);
+                    relPath = dot > 0 ? `${relPath.slice(0, dot)}_${tag}${relPath.slice(dot)}` : `${relPath}_${tag}`;
+                }
+            }
+            if (compress && window.compressImageFile) {
+                const compressed = await window.compressImageFile(file);
+                if (compressed !== file) {
+                    relPath = relPath.replace(/[^/]+$/, compressed.name);
+                    file = compressed;
+                }
+            }
+            if (encrypt && window.encryptFileWithPassphrase) {
+                const encBlob = await window.encryptFileWithPassphrase(file, state.encryptPassphrase);
+                file = new File([encBlob], file.name + '.tdenc', { type: 'application/octet-stream' });
+                relPath = relPath + '.tdenc';
+            }
             const targetPath = state.currentDir ? `${state.currentDir}/${relPath}` : relPath;
             state.queue.push({
                 id: `${Date.now()}-${Math.random()}`,
@@ -1271,7 +1993,7 @@
                 status: 'queued',
                 msg: 'Queued',
             });
-        });
+        }
         renderQueue();
         processQueue();
     }

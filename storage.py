@@ -231,6 +231,31 @@ class LocalStorage:
         full, _ = self._abs_path(rel_dir)
         os.makedirs(full, exist_ok=True)
 
+    def walk_file_stats(self, prefix="", include_reserved=False):
+        """Return list of (rel_path, size_bytes) for files under prefix."""
+        target, clean_pref = self._abs_path(prefix)
+        if os.path.isfile(target):
+            return [(clean_pref, os.stat(target).st_size)]
+        if not os.path.isdir(target):
+            return []
+        results = []
+        for root, dirs, files in os.walk(target):
+            if not include_reserved and root == self.base_dir:
+                dirs[:] = [d for d in dirs if d not in RESERVED_TOP_DIRS]
+            else:
+                dirs[:] = [d for d in dirs if d != "_trash"]
+            for fname in files:
+                if fname in (".folder", ".emptyFolderPlaceholder"):
+                    continue
+                abs_f = os.path.join(root, fname)
+                try:
+                    sz = os.stat(abs_f).st_size
+                except OSError:
+                    continue
+                sub = os.path.relpath(abs_f, self.base_dir).replace(os.sep, "/")
+                results.append((sub, sz))
+        return results
+
     def get_usage_bytes(self, prefix=""):
         target, _ = self._abs_path(prefix)
         if os.path.isfile(target):
@@ -514,6 +539,29 @@ class SupabaseStorage:
     def create_folder(self, rel_dir):
         rel_dir = clean_rel_path(rel_dir, allow_empty=False)
         self.save_bytes(join_rel(rel_dir, ".folder"), b"")
+
+    def walk_file_stats(self, prefix="", include_reserved=False):
+        """Return list of (rel_path, size_bytes) for files under prefix."""
+        prefix = clean_rel_path(prefix)
+        results = []
+        stack = [prefix]
+        while stack:
+            cur = stack.pop()
+            for child in self._list_raw(cur):
+                cname = child.get("name", "")
+                if not cname or cname in (".folder", ".emptyFolderPlaceholder"):
+                    continue
+                if cur == "" and not include_reserved and cname in RESERVED_TOP_DIRS:
+                    continue
+                if cname == "_trash" and not include_reserved:
+                    continue
+                child_rel = join_rel(cur, cname)
+                meta = child.get("metadata")
+                if isinstance(meta, dict):
+                    results.append((child_rel, int(meta.get("size", 0))))
+                else:
+                    stack.append(child_rel)
+        return results
 
     def get_usage_bytes(self, prefix=""):
         prefix = clean_rel_path(prefix)

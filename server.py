@@ -11,6 +11,7 @@ import re
 import sys
 import json
 import shutil
+import queue
 import socket
 import zipfile
 import tempfile
@@ -198,11 +199,24 @@ class FileShareHandler(BaseHTTPRequestHandler):
                     "error": "Authentication required",
                     "pin_required": bool(ACCESS_PIN),
                     "allow_guest_spaces": ALLOW_GUEST_SPACES,
+                    "share_password_required": AUTH.is_share_password_locked(self.headers, qs),
                 },
                 401,
             )
             return None, qs
         return ctx, qs
+
+    def _meta_scope_for(self, ctx, view, full_path):
+        """Return (meta_space_key, meta_item_rel_path) for storing stars/reactions/comments."""
+        if ctx["role"] == "owner" and view == "guests" and full_path.startswith("_guests/"):
+            sub = full_path[len("_guests/"):]
+            if "/" in sub:
+                slug, inner = sub.split("/", 1)
+                return f"guest_{slug}", inner
+            return f"guest_{sub}", ""
+        if ctx["role"] == "share":
+            return "owner", full_path
+        return ctx["space_key"], self._strip_scope(ctx, full_path, view=view)
 
     def _get_workspace_storage_stats(self, ctx):
         if ctx and ctx.get("role") == "guest" and GUEST_QUOTA_MB > 0:
@@ -284,6 +298,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
 
         fname = os.path.basename(target).replace('"', "")
         disp = "inline" if inline else "attachment"
+        should_count = (not inline) and (not range_header or range_header.startswith("bytes=0-"))
+        completed = False
         try:
             with info["stream"]:
                 self.send_response(info["status"])
@@ -296,8 +312,20 @@ class FileShareHandler(BaseHTTPRequestHandler):
                     self.send_header("Content-Length", str(info["size"]))
                 self.end_headers()
                 shutil.copyfileobj(info["stream"], self.wfile, 65536)
+                completed = True
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+        if completed and should_count:
+            meta_scope, meta_path = self._meta_scope_for(ctx, view, target)
+            if meta_path:
+                actor = ctx["space_name"] if ctx["role"] != "share" else "Share Link"
+                FEATURES.increment_download(meta_scope, meta_path, actor=actor)
+            if ctx["role"] == "share" and ctx.get("share_info"):
+                _, burn_path = AUTH.record_share_download(ctx["share_info"]["token"])
+                if burn_path:
+                    STORAGE.delete_item(burn_path)
+                    FEATURES.events.publish("owner", "files_updated", {"action": "burned", "path": burn_path})
 
     def _serve_zip(self, ctx, qs, paths_list, view="files"):
         if not paths_list:
@@ -371,6 +399,12 @@ class FileShareHandler(BaseHTTPRequestHandler):
         if path == "/qr.js":
             self.send_static("qr.js", "application/javascript; charset=utf-8")
             return
+        if path == "/crypto.js":
+            self.send_static("crypto.js", "application/javascript; charset=utf-8")
+            return
+        if path == "/p2p.js":
+            self.send_static("p2p.js", "application/javascript; charset=utf-8")
+            return
         if path == "/manifest.webmanifest":
             self.send_static("manifest.webmanifest", "application/manifest+json; charset=utf-8")
             return
@@ -388,6 +422,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
                     "authorized": False,
                     "pin_required": bool(ACCESS_PIN),
                     "allow_guest_spaces": ALLOW_GUEST_SPACES,
+                    "share_password_required": AUTH.is_share_password_locked(self.headers, qs),
                     "storage": self._get_workspace_storage_stats(None),
                 })
                 return
@@ -403,8 +438,49 @@ class FileShareHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/api/p2p/poll":
+            code = qs.get("code", [""])[0]
+            role = qs.get("role", [""])[0]
+            since = int(qs.get("since", ["0"])[0] or 0)
+            try:
+                msgs, nxt = FEATURES.p2p.poll_signals(code, role, since)
+                if msgs is None:
+                    self.send_json({"error": "Room not found or expired"}, 404)
+                else:
+                    self.send_json({"messages": msgs, "next": nxt})
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
         ctx, qs = self._require_auth(parsed)
         if ctx is None:
+            return
+
+        if path == "/api/events":
+            sub_key = "owner" if ctx["role"] == "share" else ctx["space_key"]
+            q_sub = FEATURES.events.subscribe(sub_key)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(b"event: connected\ndata: {}\n\n")
+                self.wfile.flush()
+                while True:
+                    try:
+                        ev = q_sub.get(timeout=20)
+                        line = f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode("utf-8")
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                FEATURES.events.unsubscribe(sub_key, q_sub)
             return
 
         if path == "/api/files":
@@ -421,18 +497,33 @@ class FileShareHandler(BaseHTTPRequestHandler):
                     fname = target_file.rsplit("/", 1)[-1]
                     entries = STORAGE.list_dir(parent_dir, include_reserved=True)
                     matched = [e for e in entries if e["name"] == fname and not e["is_dir"]]
+                    meta_map = FEATURES.get_item_meta_map("owner")
                     for m in matched:
+                        meta = meta_map.get(target_file, {})
                         m["path"] = fname
+                        m["starred"] = bool(meta.get("starred"))
+                        m["downloads"] = int(meta.get("downloads", 0))
+                        m["reactions"] = meta.get("reactions", {})
+                        m["comments"] = meta.get("comments", [])
                     items = matched
                     clean_dir = ""
                 else:
                     target_dir = self._resolve_target(ctx, req_dir, view=view, allow_empty=True)
                     include_res = (ctx["role"] in ("guest", "share")) or (view == "guests")
                     raw_items = STORAGE.list_dir(target_dir, include_reserved=include_res)
+                    meta_cache = {}
                     items = []
                     for item in raw_items:
                         item_copy = dict(item)
                         item_copy["path"] = self._strip_scope(ctx, item["path"], view=view)
+                        m_scope, m_path = self._meta_scope_for(ctx, view, item["path"])
+                        if m_scope not in meta_cache:
+                            meta_cache[m_scope] = FEATURES.get_item_meta_map(m_scope)
+                        meta = meta_cache[m_scope].get(m_path, {})
+                        item_copy["starred"] = bool(meta.get("starred"))
+                        item_copy["downloads"] = int(meta.get("downloads", 0))
+                        item_copy["reactions"] = meta.get("reactions", {})
+                        item_copy["comments"] = meta.get("comments", [])
                         items.append(item_copy)
                     clean_dir = clean_rel_path(req_dir)
             except (ValueError, PermissionError) as err:
@@ -503,6 +594,16 @@ class FileShareHandler(BaseHTTPRequestHandler):
             self.send_json({"items": FEATURES.list_trash(ctx["space_key"])})
             return
 
+        if path == "/api/analytics":
+            if ctx["role"] == "share":
+                self.send_json({"breakdown": None, "activity": []})
+                return
+            include_res = ctx["role"] == "guest"
+            breakdown = FEATURES.compute_breakdown(ctx["scope_prefix"], include_reserved=include_res)
+            activity = FEATURES.get_activity(ctx["space_key"])
+            self.send_json({"breakdown": breakdown, "activity": activity})
+            return
+
         self.send_error(404, "Not Found")
 
     def do_PUT(self):
@@ -525,7 +626,11 @@ class FileShareHandler(BaseHTTPRequestHandler):
             if not self._check_guest_quota(ctx, content_length):
                 return
             STORAGE.save_stream(target, self.rfile, content_length)
-            self.send_json({"status": "ok", "saved": self._strip_scope(ctx, target, view=view)})
+            rel_saved = self._strip_scope(ctx, target, view=view)
+            m_scope, m_path = self._meta_scope_for(ctx, view, target)
+            FEATURES.log_activity(m_scope, ctx["space_name"], "uploaded", m_path)
+            FEATURES.events.publish(m_scope, "files_updated", {"action": "upload", "path": m_path})
+            self.send_json({"status": "ok", "saved": rel_saved})
         except (ValueError, PermissionError) as err:
             self.send_json({"error": str(err)}, 400)
         except Exception as err:
@@ -534,6 +639,25 @@ class FileShareHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/p2p/create":
+            try:
+                code = FEATURES.p2p.create_room()
+                self.send_json({"status": "ok", "code": code})
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/p2p/signal":
+            try:
+                body = self.read_json_body()
+                FEATURES.p2p.post_signal(body.get("code", ""), body.get("target", ""), body.get("msg"))
+                self.send_json({"status": "ok"})
+            except KeyError as err:
+                self.send_json({"error": str(err)}, 404)
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+            return
 
         if path == "/api/guest/auth":
             try:
@@ -591,9 +715,40 @@ class FileShareHandler(BaseHTTPRequestHandler):
                                     target = self._resolve_target(ctx, rel_file, view=view, allow_empty=False)
                                     STORAGE.save_bytes(target, file_data)
                                     saved.append(self._strip_scope(ctx, target, view=view))
+                if saved:
+                    FEATURES.events.publish(ctx["space_key"], "files_updated", {"action": "upload"})
                 self.send_json({"status": "ok", "saved": saved})
             except Exception as err:
                 self.send_json({"error": f"Upload failed: {err}"}, 500)
+            return
+
+        if path == "/api/meta/react":
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                target = self._resolve_target(ctx, body.get("path", ""), view=view, allow_empty=False)
+                m_scope, m_path = self._meta_scope_for(ctx, view, target)
+                reacts = FEATURES.add_reaction(m_scope, m_path, body.get("emoji", ""), actor=ctx["space_name"])
+                self.send_json({"status": "ok", "reactions": reacts})
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+            except PermissionError as err:
+                self.send_json({"error": str(err)}, 403)
+            return
+
+        if path == "/api/meta/comment":
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                target = self._resolve_target(ctx, body.get("path", ""), view=view, allow_empty=False)
+                m_scope, m_path = self._meta_scope_for(ctx, view, target)
+                author = body.get("author") or ctx["space_name"]
+                comment = FEATURES.add_comment(m_scope, m_path, author, body.get("text", ""))
+                self.send_json({"status": "ok", "comment": comment})
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+            except PermissionError as err:
+                self.send_json({"error": str(err)}, 403)
             return
 
         if not self._require_writable(ctx):
@@ -605,6 +760,9 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 view = body.get("view", "files")
                 target = self._resolve_target(ctx, body.get("path", ""), view=view, allow_empty=False)
                 STORAGE.create_folder(target)
+                m_scope, m_path = self._meta_scope_for(ctx, view, target)
+                FEATURES.log_activity(m_scope, ctx["space_name"], "created folder", m_path)
+                FEATURES.events.publish(m_scope, "files_updated", {"action": "mkdir", "path": m_path})
                 self.send_json({"status": "ok", "path": self._strip_scope(ctx, target, view=view)})
             except (ValueError, PermissionError) as err:
                 self.send_json({"error": str(err)}, 400)
@@ -619,6 +777,11 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 src = self._resolve_target(ctx, body.get("src", ""), view=view, allow_empty=False)
                 dst = self._resolve_target(ctx, body.get("dst", ""), view=view, allow_empty=False)
                 STORAGE.move_item(src, dst)
+                m_scope, m_src = self._meta_scope_for(ctx, view, src)
+                _, m_dst = self._meta_scope_for(ctx, view, dst)
+                FEATURES.rename_meta(m_scope, m_src, m_dst)
+                FEATURES.log_activity(m_scope, ctx["space_name"], "moved/renamed", f"{m_src} -> {m_dst}")
+                FEATURES.events.publish(m_scope, "files_updated", {"action": "move"})
                 self.send_json({"status": "ok"})
             except FileNotFoundError as err:
                 self.send_json({"error": str(err)}, 404)
@@ -682,6 +845,18 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(err)}, 500)
             return
 
+        if path == "/api/meta/star":
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                target = self._resolve_target(ctx, body.get("path", ""), view=view, allow_empty=False)
+                m_scope, m_path = self._meta_scope_for(ctx, view, target)
+                starred = FEATURES.toggle_star(m_scope, m_path, actor=ctx["space_name"])
+                self.send_json({"status": "ok", "starred": starred})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
         if path == "/api/shares":
             if not self._require_owner(ctx):
                 return
@@ -692,6 +867,10 @@ class FileShareHandler(BaseHTTPRequestHandler):
                     share_type=body.get("type", "file"),
                     ttl_hours=float(body.get("ttl_hours", 0) or 0),
                     label=body.get("label", ""),
+                    alias=body.get("alias", ""),
+                    password=body.get("password", ""),
+                    max_downloads=int(body.get("max_downloads", 0) or 0),
+                    burn_file=bool(body.get("burn_file", False)),
                 )
                 self.send_json({"status": "ok", "share": rec})
             except (ValueError, PermissionError) as err:

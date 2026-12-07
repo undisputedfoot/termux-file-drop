@@ -15,6 +15,7 @@
             <div class="brand">
                 <h1>⚡ Termux Drop <span class="badge" id="workspaceBadge">File Share</span></h1>
                 <span class="badge badge-warn hidden" id="readonlyBadge">Read-Only</span>
+                <span class="mini-badge hidden" id="liveSyncBadge">● Live Sync</span>
             </div>
             <div class="topbar-right">
                 <span class="pill" id="storagePill">
@@ -30,6 +31,15 @@
         <!-- Auth / Space Selection Gate -->
         <section id="authGate" class="hidden">
             <div class="auth-grid">
+                <div class="auth-panel hidden" id="sharePasswordPanel">
+                    <h2>🔐 Protected Share Link</h2>
+                    <p>This shared link requires a password to view and download.</p>
+                    <div class="stack">
+                        <input type="password" id="sharePwInput" class="input" placeholder="Enter Share Password...">
+                        <button class="btn btn-primary" id="sharePwUnlockBtn">Unlock Share</button>
+                    </div>
+                </div>
+
                 <div class="auth-panel" id="ownerLoginPanel">
                     <h2>🔒 Owner Vault</h2>
                     <p>Enter your private Access PIN to manage your files, folders, share links, and guest spaces.</p>
@@ -57,6 +67,8 @@
             <div class="nav-tabs hidden" id="mainTabs">
                 <button class="tab-btn active" data-tab="files">📁 My Files</button>
                 <button class="tab-btn" data-tab="notes">📋 Clipboard</button>
+                <button class="tab-btn" data-tab="p2p">📡 P2P Beam</button>
+                <button class="tab-btn" data-tab="analytics">📊 Analytics</button>
                 <button class="tab-btn" data-tab="trash">🗑️ Trash</button>
                 <button class="tab-btn owner-only" data-tab="guests">👥 Guest Spaces</button>
                 <button class="tab-btn owner-only" data-tab="shares">🔗 Share Links</button>
@@ -76,8 +88,22 @@
                 <div class="dropzone" id="dropzone">
                     <svg viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
                     <h2>Drop files or folders here to upload</h2>
-                    <p>or tap to select files (streaming upload queue)</p>
+                    <p>or tap to select files (streaming queue + optional compression &amp; AES-GCM encryption)</p>
                     <input type="file" id="fileInput" multiple class="hidden">
+                    <input type="file" id="scanPdfInput" accept="image/*" capture="environment" multiple class="hidden">
+                </div>
+
+                <!-- Quick Create & Upload Options -->
+                <div class="quick-bar" id="quickBar">
+                    <div class="quick-group">
+                        <button class="btn btn-sm" id="voiceNoteBtn">🎙️ Voice Note</button>
+                        <button class="btn btn-sm" id="scanPdfBtn">📷 Scan to PDF</button>
+                        <button class="btn btn-sm" id="newTextFileBtn">📝 New Text / MD</button>
+                    </div>
+                    <div class="quick-group">
+                        <label class="toggle-label"><input type="checkbox" id="compressImgChk"> 🗜️ Compress Photos</label>
+                        <label class="toggle-label"><input type="checkbox" id="encryptUploadChk"> 🔒 Encrypt (E2EE)</label>
+                    </div>
                 </div>
 
                 <!-- Upload Queue -->
@@ -95,10 +121,12 @@
                     <div class="toolbar-controls">
                         <button class="btn btn-sm" id="newFolderBtn">📁 New Folder</button>
                         <button class="btn btn-sm hidden" id="inviteGuestBtn">👥 Invite Friend</button>
+                        <button class="btn btn-sm hidden" id="playlistBtn">🎵 Play Audio</button>
+                        <button class="btn btn-sm hidden" id="slideshowBtn">🖼️ Slideshow</button>
                         <button class="btn btn-sm" id="viewModeBtn" title="Switch List / Grid View">⊞ Grid</button>
                         <input type="text" id="searchInput" class="input" placeholder="Search...">
                         <select id="sortSelect" class="select">
-                            <option value="name-asc">Name (A-Z)</option>
+                            <option value="name-asc">Starred + Name (A-Z)</option>
                             <option value="name-desc">Name (Z-A)</option>
                             <option value="date-desc">Newest first</option>
                             <option value="date-asc">Oldest first</option>
@@ -135,7 +163,7 @@
             <section id="notesSection" class="hidden">
                 <div class="card">
                     <div class="card-title">
-                        <span>📋 Clipboard Drop (Text & Links Sync)</span>
+                        <span>📋 Clipboard Drop (Text &amp; Links Sync)</span>
                     </div>
                     <div class="stack">
                         <textarea id="noteInput" class="input" rows="3" placeholder="Paste a link, code snippet, or quick note to sync across devices..."></textarea>
@@ -145,6 +173,57 @@
                     </div>
                     <div id="notesList" style="margin-top:12px">
                         <div class="empty-state">No notes yet.</div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Direct P2P WebRTC Beam Section -->
+            <section id="p2pSection" class="hidden">
+                <div class="auth-grid">
+                    <div class="card">
+                        <div class="card-title"><span>📤 Send Any Size File (Direct P2P)</span></div>
+                        <p style="font-size:0.84rem;color:var(--dim);margin-bottom:12px">
+                            Send large videos or folders directly device-to-device over WebRTC—bypasses cloud storage limits completely!
+                        </p>
+                        <div class="stack">
+                            <input type="file" id="p2pFileInput" class="input">
+                            <button class="btn btn-primary" id="p2pSendBtn">Create P2P Room &amp; Send</button>
+                            <div id="p2pSendCodeBox" class="p2p-code hidden"></div>
+                            <div id="p2pSendStatus" style="font-size:0.84rem;color:var(--dim)"></div>
+                            <div class="progress-bg hidden" id="p2pSendBarWrap"><div class="progress-fill" id="p2pSendBar"></div></div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-title"><span>📥 Receive Direct P2P File</span></div>
+                        <p style="font-size:0.84rem;color:var(--dim);margin-bottom:12px">
+                            Enter the 6-character Room Code from your friend's screen to receive directly in your browser.
+                        </p>
+                        <div class="stack">
+                            <input type="text" id="p2pJoinInput" class="input" placeholder="Room Code (e.g. A7K9P2)" style="text-transform:uppercase">
+                            <button class="btn btn-primary" id="p2pReceiveBtn">Connect &amp; Receive</button>
+                            <div id="p2pRecvStatus" style="font-size:0.84rem;color:var(--dim)"></div>
+                            <div class="progress-bg hidden" id="p2pRecvBarWrap"><div class="progress-fill" id="p2pRecvBar"></div></div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Analytics & Activity Section -->
+            <section id="analyticsSection" class="hidden">
+                <div class="card">
+                    <div class="card-title">
+                        <span>📊 Storage Breakdown</span>
+                        <button class="btn btn-sm" id="refreshAnalyticsBtn">Refresh</button>
+                    </div>
+                    <div id="breakdownBox">
+                        <div class="empty-state">Loading analytics...</div>
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="card-title"><span>🕒 Recent Activity Feed</span></div>
+                    <div id="activityBox">
+                        <div class="empty-state">No activity recorded yet.</div>
                     </div>
                 </div>
             </section>
@@ -166,7 +245,7 @@
             <section id="sharesSection" class="hidden">
                 <div class="card">
                     <div class="card-title">
-                        <span>🔗 Active Share & Friend Links</span>
+                        <span>🔗 Active Share &amp; Friend Links</span>
                         <button class="btn btn-sm btn-primary" id="createGuestLinkBtn">+ Create Friend Upload Link</button>
                     </div>
                     <div id="sharesList">
@@ -177,14 +256,20 @@
         </main>
     </div>
 
-    <!-- Preview Modal -->
+    <!-- Preview & Collaborative Modal -->
     <div class="modal-backdrop hidden" id="previewModal">
         <div class="modal">
             <div class="modal-header">
                 <h3 id="previewTitle">Preview</h3>
-                <button class="btn btn-sm" id="closePreviewBtn">✕ Close</button>
+                <div style="display:flex;gap:6px">
+                    <button class="btn btn-sm hidden" id="editFileBtn">✏️ Edit</button>
+                    <button class="btn btn-sm" id="closePreviewBtn">✕ Close</button>
+                </div>
             </div>
-            <div class="modal-body" id="previewBody"></div>
+            <div class="modal-body">
+                <div id="previewBody"></div>
+                <div id="previewExtra"></div>
+            </div>
             <div class="modal-footer">
                 <button class="btn btn-sm" id="prevPreviewBtn">◀ Prev</button>
                 <button class="btn btn-sm" id="nextPreviewBtn">Next ▶</button>
@@ -194,9 +279,9 @@
         </div>
     </div>
 
-    <!-- Dialog Modal (New Folder / Rename / Move / Share / QR / Confirm) -->
+    <!-- Dialog Modal (New Folder / Rename / Move / Share / QR / Voice / Editor) -->
     <div class="modal-backdrop hidden" id="dialogModal">
-        <div class="modal modal-sm">
+        <div class="modal modal-sm" id="dialogCard">
             <div class="modal-header">
                 <h3 id="dialogTitle">Dialog</h3>
                 <button class="btn btn-sm" id="closeDialogBtn">✕</button>
@@ -208,6 +293,8 @@
 
     <div class="toast hidden" id="toast"></div>
     <script src="/qr.js"></script>
+    <script src="/crypto.js"></script>
+    <script src="/p2p.js"></script>
     <script src="/app.js"></script>
 </body>
 </html>
