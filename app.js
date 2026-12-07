@@ -9,6 +9,8 @@
         guestPin: localStorage.getItem('drop_guest_pin') || '',
         shareToken: urlShareToken,
         sharePassword: '',
+        folderTokens: JSON.parse(sessionStorage.getItem('drop_folder_tokens') || '{}'),
+        hasRecoveryCode: false,
         role: 'owner',
         readOnly: false,
         spaceName: 'My Files',
@@ -121,6 +123,8 @@
         } else if (state.accessPin) {
             h['X-Access-Pin'] = state.accessPin;
         }
+        const ftoks = Object.values(state.folderTokens || {}).filter(Boolean);
+        if (ftoks.length) h['X-Folder-Tokens'] = ftoks.join(',');
         return h;
     }
 
@@ -138,6 +142,8 @@
         } else if (state.accessPin) {
             p.set('pin', state.accessPin);
         }
+        const ftoks = Object.values(state.folderTokens || {}).filter(Boolean);
+        if (ftoks.length) p.set('ftok', ftoks.join(','));
         return p.toString();
     }
 
@@ -358,6 +364,7 @@
             state.role = sess.role;
             state.readOnly = Boolean(sess.read_only);
             state.spaceName = sess.space_name || 'My Files';
+            state.hasRecoveryCode = Boolean(sess.has_recovery_code);
 
             $('authGate').classList.add('hidden');
             $('appMain').classList.remove('hidden');
@@ -454,6 +461,53 @@
         } catch (err) {
             showToast(err.message || 'Passkey unlock failed');
         }
+    };
+
+    $('forgotOwnerPinBtn').onclick = () => {
+        openDialog(
+            '🗝️ Recover Misplaced Owner PIN',
+            `<div class="stack">
+                <p style="font-size:0.86rem;color:var(--dim)">
+                    Enter the <strong>Emergency Recovery Key</strong> (<code>DROP-XXXX-XXXX-XXXX</code>) you saved from Settings, then choose a new Owner PIN.
+                </p>
+                <input id="recCodeInput" class="input" placeholder="DROP-XXXX-XXXX-XXXX" />
+                <input id="recNewPinInput" type="password" class="input" placeholder="Choose new Owner PIN (min 4 chars)" />
+                <div class="banner info-banner" style="font-size:0.8rem">
+                    <strong>Haven't generated a Recovery Key yet?</strong><br>
+                    • <strong>On Render Cloud:</strong> Open Render Dashboard → Environment → update <code>ACCESS_PIN</code>.<br>
+                    • <strong>On Termux / Local:</strong> Restart <code>python3 server.py</code> or set your <code>ACCESS_PIN</code> environment variable.
+                </div>
+            </div>`,
+            [
+                { label: 'Cancel', onClick: (c) => c() },
+                {
+                    label: '🔓 Reset PIN & Sign In',
+                    className: 'btn btn-primary',
+                    onClick: async (close) => {
+                        const recovery_code = ($('recCodeInput')?.value || '').trim();
+                        const new_pin = ($('recNewPinInput')?.value || '').trim();
+                        if (!recovery_code || new_pin.length < 4) {
+                            return showToast('Enter recovery key and a new PIN (min 4 chars)');
+                        }
+                        const res = await fetch('/api/auth/recover', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ recovery_code, new_pin }),
+                        });
+                        const data = await res.json();
+                        if (!res.ok) return showToast(data.error || 'Recovery failed');
+                        close();
+                        state.accessPin = new_pin;
+                        state.ownerSessionToken = '';
+                        localStorage.setItem('drop_owner_pin', new_pin);
+                        window.DropManual?.celebrate();
+                        window.DropManual?.playTone('unlock');
+                        showToast('Owner PIN reset! Unlocking vault...');
+                        initSession();
+                    },
+                },
+            ]
+        );
     };
 
     $('scanQrBtn').onclick = () => window.DropScanner?.open(openDialog, showToast);
@@ -598,6 +652,10 @@
                 return;
             }
             const data = await res.json();
+            if (res.status === 423) {
+                openUnlockFolderDialog(data.locked_folder || state.currentDir, data.hint || '', () => fetchFiles());
+                return;
+            }
             if (!res.ok) return showToast(data.error || 'Error loading files');
             state.items = data.files || [];
             state.selected.clear();
@@ -734,6 +792,12 @@
     function buildMetaBadges(item) {
         const wrap = document.createElement('div');
         wrap.className = 'meta-badges';
+        if (item.is_dir && item.locked) {
+            const b = document.createElement('span');
+            b.className = `mini-badge ${item.unlocked ? 'badge-unlock' : 'badge-lock'}`;
+            b.textContent = item.unlocked ? '🔓 Unlocked' : '🔒 Locked';
+            wrap.appendChild(b);
+        }
         if (item.downloads > 0) {
             const b = document.createElement('span');
             b.className = 'mini-badge';
@@ -758,8 +822,146 @@
         return wrap;
     }
 
+    function saveFolderToken(folderPath, token) {
+        if (!token) {
+            delete state.folderTokens[folderPath];
+        } else {
+            state.folderTokens[folderPath] = token;
+        }
+        sessionStorage.setItem('drop_folder_tokens', JSON.stringify(state.folderTokens));
+    }
+
+    function openLockFolderDialog(item) {
+        openDialog(
+            `🔒 Lock Folder — ${item.name}`,
+            `<div class="stack">
+                <p style="font-size:0.85rem;color:var(--dim)">
+                    Protect <strong>${escapeHtml(item.name)}</strong> with a folder password or PIN. Even if you misplace it later, you can recover it using your Owner PIN or Emergency Recovery Key!
+                </p>
+                <input id="flPinInput" type="password" class="input" placeholder="Set folder password / PIN (min 3 chars)" />
+                <input id="flHintInput" class="input" placeholder="Optional memory hint (e.g. Anniversary year)" />
+            </div>`,
+            [
+                { label: 'Cancel', onClick: (c) => c() },
+                {
+                    label: '🔒 Lock Folder',
+                    className: 'btn btn-primary',
+                    onClick: async (close) => {
+                        const pin = ($('flPinInput')?.value || '').trim();
+                        const hint = ($('flHintInput')?.value || '').trim();
+                        if (pin.length < 3) return showToast('Passcode must be at least 3 characters');
+                        const res = await fetch('/api/folder/lock', {
+                            method: 'POST',
+                            headers: authHeaders({ 'Content-Type': 'application/json' }),
+                            body: JSON.stringify({ path: item.path, pin, hint }),
+                        });
+                        const data = await res.json();
+                        if (!res.ok) return showToast(data.error || 'Could not lock folder');
+                        saveFolderToken(item.path, '');
+                        close();
+                        window.DropManual?.playTone('success');
+                        showToast(`Locked "${item.name}"!`);
+                        fetchFiles();
+                    },
+                },
+            ]
+        );
+    }
+
+    function openUnlockFolderDialog(folderPath, hint = '', onUnlocked = null) {
+        const fname = folderPath.split('/').pop() || folderPath;
+        openDialog(
+            `🔒 Folder Locked — ${fname}`,
+            `<div class="stack">
+                ${hint ? `<div class="banner info-banner">💡 Hint: <strong>${escapeHtml(hint)}</strong></div>` : ''}
+                <input id="ulFolderPinInp" type="password" class="input" placeholder="Enter folder password or PIN..." />
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                    <button type="button" class="btn btn-sm" id="ulForgotBtn">🗝️ Misplaced folder password?</button>
+                </div>
+                <div id="ulRecoverBox" class="stack hidden" style="padding-top:8px;border-top:1px solid var(--border)">
+                    <p style="font-size:0.82rem;color:var(--dim)">Unlock, reset, or remove the lock using your <strong>Owner PIN</strong> or <strong>Emergency Recovery Key</strong>:</p>
+                    <input id="ulOwnerSecretInp" type="password" class="input" placeholder="Owner PIN or DROP-XXXX-XXXX-XXXX (blank if no Owner PIN set)" />
+                    <select id="ulRecoverActionSel" class="select">
+                        <option value="unlock">Unlock for this session</option>
+                        <option value="reset">Set a new folder password & unlock</option>
+                        <option value="remove">Remove folder lock permanently</option>
+                    </select>
+                    <input id="ulNewFolderPinInp" type="password" class="input hidden" placeholder="New folder password (min 3 chars)" />
+                    <button type="button" class="btn btn-primary" id="ulRecoverRunBtn">🗝️ Recover & Unlock Folder</button>
+                </div>
+            </div>`,
+            [
+                { label: 'Cancel', onClick: (c) => c() },
+                {
+                    label: '🔓 Unlock',
+                    className: 'btn btn-primary',
+                    onClick: async (close) => {
+                        const pin = ($('ulFolderPinInp')?.value || '').trim();
+                        if (!pin) return showToast('Enter folder password');
+                        const res = await fetch('/api/folder/unlock', {
+                            method: 'POST',
+                            headers: authHeaders({ 'Content-Type': 'application/json' }),
+                            body: JSON.stringify({ path: folderPath, pin }),
+                        });
+                        const data = await res.json();
+                        if (!res.ok) return showToast(data.error || 'Incorrect password');
+                        saveFolderToken(folderPath, data.token);
+                        close();
+                        window.DropManual?.playTone('unlock');
+                        showToast(`Unlocked "${fname}"!`);
+                        if (onUnlocked) onUnlocked();
+                    },
+                },
+            ]
+        );
+
+        $('ulForgotBtn').onclick = () => $('ulRecoverBox').classList.toggle('hidden');
+        $('ulRecoverActionSel').onchange = (e) => {
+            $('ulNewFolderPinInp').classList.toggle('hidden', e.target.value !== 'reset');
+        };
+        $('ulRecoverRunBtn').onclick = async () => {
+            const secret = ($('ulOwnerSecretInp')?.value || '').trim();
+            const act = $('ulRecoverActionSel').value;
+            const newPin = ($('ulNewFolderPinInp')?.value || '').trim();
+            const isRecoveryKey = /^DROP-/i.test(secret);
+            const payload = {
+                path: folderPath,
+                owner_pin: isRecoveryKey ? '' : secret,
+                recovery_code: isRecoveryKey ? secret : '',
+                remove_lock: act === 'remove',
+                new_pin: act === 'reset' ? newPin : '',
+            };
+            const res = await fetch('/api/folder/recover-lock', {
+                method: 'POST',
+                headers: authHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify(payload),
+            });
+            const data = await res.json();
+            if (!res.ok) return showToast(data.error || 'Recovery failed');
+            if (data.removed) {
+                saveFolderToken(folderPath, '');
+                showToast(`Folder lock removed from "${fname}"!`);
+            } else {
+                saveFolderToken(folderPath, data.token);
+                showToast(`Recovered & unlocked "${fname}"!`);
+            }
+            closeDialog();
+            window.DropManual?.celebrate();
+            window.DropManual?.playTone('unlock');
+            if (onUnlocked) onUnlocked();
+            else fetchFiles();
+        };
+    }
+
     function openItem(item) {
         if (item.is_dir) {
+            if (item.locked && !item.unlocked) {
+                openUnlockFolderDialog(item.path, item.lock_hint || '', () => {
+                    state.currentDir = item.path;
+                    fetchFiles();
+                });
+                return;
+            }
             state.currentDir = item.path;
             fetchFiles();
         } else if (getExt(item.name) === 'tdenc') {
@@ -881,13 +1083,91 @@
                 dlLink.href = fileUrl('download', item.path);
                 dlLink.setAttribute('download', item.name);
                 actions.appendChild(dlLink);
+
+                const ext = getExt(item.name);
+                if (!state.readOnly && ['jpg', 'jpeg', 'png', 'pdf', 'docx', 'pptx', 'xlsx'].includes(ext)) {
+                    const metaBtn = document.createElement('button');
+                    metaBtn.className = 'btn btn-sm';
+                    metaBtn.textContent = '🕵️';
+                    metaBtn.title = 'Inspect & Strip Hidden Metadata';
+                    metaBtn.onclick = () => window.DropDocStudio?.openMetadataModal(item);
+                    actions.appendChild(metaBtn);
+                }
+                if (!state.readOnly && ext === 'pdf') {
+                    const pdfBtn = document.createElement('button');
+                    pdfBtn.className = 'btn btn-sm';
+                    pdfBtn.textContent = '📄';
+                    pdfBtn.title = 'Edit PDF (Reorder / Rotate / Watermark / Delete Pages)';
+                    pdfBtn.onclick = () => window.DropDocStudio?.openPdfEditorModal(item);
+                    actions.appendChild(pdfBtn);
+                }
+                if (!state.readOnly && (ext === 'pdf' || ext === 'docx')) {
+                    const convBtn = document.createElement('button');
+                    convBtn.className = 'btn btn-sm';
+                    convBtn.textContent = '🔄';
+                    convBtn.title = ext === 'pdf' ? 'Convert PDF -> Word (.docx)' : 'Convert Word (.docx) -> PDF';
+                    convBtn.onclick = () => window.DropDocStudio?.openConverterModal(item);
+                    actions.appendChild(convBtn);
+                }
             }
         } else {
             const openBtn = document.createElement('button');
             openBtn.className = 'btn btn-sm btn-primary';
-            openBtn.textContent = 'Open';
+            openBtn.textContent = (item.locked && !item.unlocked) ? '🔓 Unlock' : 'Open';
             openBtn.onclick = () => openItem(item);
             actions.appendChild(openBtn);
+
+            if (!state.readOnly && state.view === 'files') {
+                const flBtn = document.createElement('button');
+                flBtn.className = 'btn btn-sm';
+                flBtn.textContent = item.locked ? '🗝️ Lock' : '🔒';
+                flBtn.title = item.locked ? 'Unlock / Manage / Recover Folder Password' : 'Lock Folder with Password';
+                flBtn.onclick = () => {
+                    if (item.locked) {
+                        openUnlockFolderDialog(item.path, item.lock_hint || '', () => fetchFiles());
+                    } else {
+                        openLockFolderDialog(item);
+                    }
+                };
+                actions.appendChild(flBtn);
+            }
+
+            if (state.role === 'owner' && state.view === 'guests' && !state.currentDir) {
+                const rstBtn = document.createElement('button');
+                rstBtn.className = 'btn btn-sm';
+                rstBtn.textContent = '🔑 PIN';
+                rstBtn.title = 'Reset Guest Space Passcode';
+                rstBtn.onclick = () => {
+                    openDialog(
+                        `🔑 Reset Passcode — ${item.name}`,
+                        `<div class="stack">
+                            <p style="font-size:0.85rem;color:var(--dim)">Set a new personal passcode if your friend misplaced theirs.</p>
+                            <input id="rstGuestPinInp" type="password" class="input" placeholder="New guest passcode (min 3 chars)" />
+                        </div>`,
+                        [
+                            { label: 'Cancel', onClick: (c) => c() },
+                            {
+                                label: 'Save New Passcode',
+                                className: 'btn btn-primary',
+                                onClick: async (close) => {
+                                    const new_pin = ($('rstGuestPinInp')?.value || '').trim();
+                                    if (new_pin.length < 3) return showToast('Min 3 characters');
+                                    const res = await fetch('/api/guests/reset-pin', {
+                                        method: 'POST',
+                                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                                        body: JSON.stringify({ slug: item.name, new_pin }),
+                                    });
+                                    const data = await res.json();
+                                    if (!res.ok) return showToast(data.error || 'Failed to reset passcode');
+                                    close();
+                                    showToast(`Updated passcode for ${item.name}!`);
+                                },
+                            },
+                        ]
+                    );
+                };
+                actions.appendChild(rstBtn);
+            }
         }
 
         if (state.role === 'owner' && state.view === 'files') {
@@ -1004,12 +1284,27 @@
         $('editFileBtn').classList.add('hidden');
         $('watchPartyBtn').classList.add('hidden');
         $('annotateBtn').classList.add('hidden');
+        $('metaFileBtn').classList.add('hidden');
+        $('pdfEditBtn').classList.add('hidden');
+        $('convertDocBtn').classList.add('hidden');
         $('versionsBtn').classList.add('hidden');
         $('askAiBtn').classList.add('hidden');
         state.activeMediaEl = null;
         state.activeMediaPath = item.path;
 
         if (!state.readOnly && !item.is_dir) {
+            if (['jpg', 'jpeg', 'png', 'pdf', 'docx', 'pptx', 'xlsx'].includes(ext)) {
+                $('metaFileBtn').classList.remove('hidden');
+                $('metaFileBtn').onclick = () => window.DropDocStudio?.openMetadataModal(item);
+            }
+            if (ext === 'pdf') {
+                $('pdfEditBtn').classList.remove('hidden');
+                $('pdfEditBtn').onclick = () => window.DropDocStudio?.openPdfEditorModal(item);
+            }
+            if (ext === 'pdf' || ext === 'docx') {
+                $('convertDocBtn').classList.remove('hidden');
+                $('convertDocBtn').onclick = () => window.DropDocStudio?.openConverterModal(item);
+            }
             $('versionsBtn').classList.remove('hidden');
             $('versionsBtn').onclick = () => window.DropTimeMachine?.open({
                 item,
@@ -2092,6 +2387,9 @@
 
     // --- Owner Settings: Passkeys & Webhooks ---
     async function loadSettings() {
+        $('recoveryKeyStatus').textContent = state.hasRecoveryCode
+            ? '✅ An Emergency Recovery Key is active. Generating a new one will replace the previous key.'
+            : '⚠️ No Recovery Key generated yet. Tap "Generate / Rotate Key" now and save it somewhere safe.';
         const [pkRes, whRes] = await Promise.all([
             fetch('/api/webauthn/passkeys', { headers: authHeaders() }),
             fetch('/api/webhooks', { headers: authHeaders() }),
@@ -2351,6 +2649,10 @@
             renderQueue();
         }
         state.uploading = false;
+        if (state.queue.some((q) => q.status === 'done')) {
+            window.DropManual?.celebrate();
+            window.DropManual?.playTone('success');
+        }
         fetchFiles();
     }
 
@@ -2443,6 +2745,84 @@
             xhr.send(file);
         });
     }
+
+    $('genRecoveryKeyBtn').onclick = async () => {
+        const res = await fetch('/api/recovery/generate', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: '{}',
+        });
+        const data = await res.json();
+        if (!res.ok) return showToast(data.error || 'Could not generate recovery key');
+        state.hasRecoveryCode = true;
+        loadSettings();
+        window.DropManual?.celebrate();
+        window.DropManual?.playTone('unlock');
+        openDialog(
+            '🆘 Save Your Emergency Recovery Key',
+            `<div class="stack">
+                <div class="banner warn-banner">Write this key down or save it in a password manager. It will NOT be shown again!</div>
+                <div class="p2p-code" style="font-size:1.25rem;letter-spacing:2px">${escapeHtml(data.recovery_code)}</div>
+                <p style="font-size:0.83rem;color:var(--dim)">
+                    Use it if you ever misplace your Owner PIN or forget a Locked Folder password.
+                </p>
+            </div>`,
+            [
+                { label: '📋 Copy Key', className: 'btn btn-primary', onClick: () => copyText(data.recovery_code) },
+                { label: 'Done', onClick: (c) => c() },
+            ]
+        );
+    };
+
+    $('docStudioQuickBtn').onclick = () => window.DropDocStudio?.openConverterModal(null);
+    $('mergePdfQuickBtn').onclick = () => {
+        const selectedPdfs = state.items.filter((it) => state.selected.has(it.path) && it.name.toLowerCase().endsWith('.pdf'));
+        window.DropDocStudio?.openPdfMergeModal(selectedPdfs.length >= 2 ? selectedPdfs : state.items);
+    };
+    $('openGuideBtn').onclick = () => window.DropManual?.openManual();
+
+    // Accent Dots & Celebration FX Toggle
+    const syncAccentDots = () => {
+        const cur = localStorage.getItem('td_accent') || 'sky';
+        document.querySelectorAll('.accent-dot').forEach((d) => {
+            d.classList.toggle('active', d.dataset.accent === cur);
+            d.onclick = () => {
+                window.DropManual?.applyAccent(d.dataset.accent);
+                syncAccentDots();
+            };
+        });
+        const fxBtn = $('funFxBtn');
+        if (fxBtn) {
+            const on = window.DropManual ? window.DropManual.getFunEnabled() : true;
+            fxBtn.style.opacity = on ? '1' : '0.4';
+            fxBtn.title = on ? 'Celebration Confetti & Sounds: ON' : 'Celebration Confetti & Sounds: OFF';
+            fxBtn.onclick = () => {
+                if (!window.DropManual) return;
+                const nxt = !window.DropManual.getFunEnabled();
+                window.DropManual.setFunEnabled(nxt);
+                if (nxt) {
+                    window.DropManual.celebrate();
+                    window.DropManual.playTone('unlock');
+                }
+                syncAccentDots();
+            };
+        }
+    };
+    syncAccentDots();
+
+    window.DropBridge = {
+        authHeaders,
+        authQueryParams,
+        openDialog,
+        closeDialog,
+        showToast,
+        escapeHtml,
+        getView: () => state.view,
+        getDir: () => state.currentDir,
+        refresh: () => fetchFiles(),
+        celebrate: () => window.DropManual?.celebrate(),
+        playTone: (k) => window.DropManual?.playTone(k),
+    };
 
     initSession();
 })();

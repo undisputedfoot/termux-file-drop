@@ -14,10 +14,14 @@ import hashlib
 import secrets
 import threading
 
+import base64
 from storage import clean_rel_path, join_rel, RESERVED_TOP_DIRS
 
 SHARES_META_PATH = "_drop_meta/shares.json"
 GUESTS_META_PATH = "_drop_meta/guests.json"
+RECOVERY_META_PATH = "_drop_meta/recovery.json"
+PIN_OVERRIDE_META_PATH = "_drop_meta/owner_pin_override.json"
+FOLDER_SIGNER_PATH = "_drop_meta/folder_signer.json"
 
 
 def _slugify(name):
@@ -270,12 +274,244 @@ class AccessManager:
         self.storage.delete_item(f"_drop_meta/trash_guest_{clean_slug}.json")
         self.storage.delete_item(f"_drop_meta/meta_guest_{clean_slug}.json")
         self.storage.delete_item(f"_drop_meta/versions_guest_{clean_slug}.json")
+        self.storage.delete_item(f"_drop_meta/folder_locks_guest_{clean_slug}.json")
         with self._lock:
             guests = self._read_json(GUESTS_META_PATH)
             if clean_slug in guests:
                 del guests[clean_slug]
                 self._write_json(GUESTS_META_PATH, guests)
         return True
+
+    def reset_guest_pin(self, slug, new_pin):
+        """Allow Owner to reset a misplaced Guest Space passcode."""
+        clean_slug = _slugify(slug)
+        if not clean_slug or len(new_pin.strip()) < 3:
+            raise ValueError("Guest space name and new passcode (min 3 chars) required")
+        with self._lock:
+            guests = self._read_json(GUESTS_META_PATH)
+            if clean_slug not in guests:
+                raise ValueError("Guest space not found")
+            guests[clean_slug]["pin_hash"] = _hash_secret(new_pin.strip())
+            guests[clean_slug]["updated_at"] = time.time()
+            self._write_json(GUESTS_META_PATH, guests)
+        return True
+
+    # --- Owner PIN Override & Emergency Recovery Key ---
+
+    def is_owner_pin_protected(self):
+        if self.access_pin:
+            return True
+        ov = self._read_json(PIN_OVERRIDE_META_PATH)
+        return bool(ov.get("pin_hash"))
+
+    def verify_owner_pin(self, req_pin):
+        req_pin = (req_pin or "").strip()
+        ov = self._read_json(PIN_OVERRIDE_META_PATH)
+        if ov.get("pin_hash"):
+            return bool(req_pin and _verify_secret(req_pin, ov["pin_hash"]))
+        if not self.access_pin:
+            return True
+        return hmac.compare_digest(req_pin, self.access_pin)
+
+    def has_recovery_code(self):
+        rec = self._read_json(RECOVERY_META_PATH)
+        return bool(rec.get("code_hash"))
+
+    @staticmethod
+    def _normalize_recovery_code(code):
+        return re.sub(r"[^A-Z0-9]", "", (code or "").upper())
+
+    def generate_recovery_code(self):
+        """Generate a one-time Emergency Recovery Key (DROP-XXXX-XXXX-XXXX) and store its hash."""
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        parts = ["".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(3)]
+        formatted = "DROP-" + "-".join(parts)
+        norm = self._normalize_recovery_code(formatted)
+        with self._lock:
+            self._write_json(
+                RECOVERY_META_PATH,
+                {"code_hash": _hash_secret(norm), "created_at": time.time()},
+            )
+        return formatted
+
+    def verify_recovery_code(self, code):
+        norm = self._normalize_recovery_code(code)
+        if len(norm) < 8:
+            return False
+        rec = self._read_json(RECOVERY_META_PATH)
+        stored = rec.get("code_hash", "")
+        return bool(stored and _verify_secret(norm, stored))
+
+    def verify_and_reset_owner_pin(self, recovery_code, new_pin):
+        """Verify Emergency Recovery Key and set a persistent Owner PIN override."""
+        if not self.verify_recovery_code(recovery_code):
+            raise PermissionError("Invalid recovery key")
+        new_pin = (new_pin or "").strip()
+        if len(new_pin) < 4:
+            raise ValueError("New Owner PIN must be at least 4 characters")
+        with self._lock:
+            self._write_json(
+                PIN_OVERRIDE_META_PATH,
+                {"pin_hash": _hash_secret(new_pin), "updated_at": time.time()},
+            )
+        return True
+
+    # --- Locked Folders & Unlock Recovery ---
+
+    def _folder_locks_path(self, space_key):
+        safe_key = re.sub(r"[^a-zA-Z0-9_-]", "_", space_key or "owner")
+        return f"_drop_meta/folder_locks_{safe_key}.json"
+
+    def _get_folder_signer(self):
+        with self._lock:
+            data = self._read_json(FOLDER_SIGNER_PATH)
+            key_hex = data.get("key")
+            if not key_hex:
+                key_hex = secrets.token_hex(32)
+                self._write_json(FOLDER_SIGNER_PATH, {"key": key_hex})
+        return bytes.fromhex(key_hex)
+
+    def _mint_folder_token(self, space_key, rel_dir, ttl_seconds=43200):
+        clean_dir = clean_rel_path(rel_dir, allow_empty=False)
+        exp = int(time.time()) + ttl_seconds
+        payload = f"{space_key}|{clean_dir}|{exp}"
+        sig = hmac.new(self._get_folder_signer(), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+        raw_tok = f"{payload}|{sig}".encode("utf-8")
+        return base64.urlsafe_b64encode(raw_tok).decode("ascii").rstrip("=")
+
+    def verify_folder_token(self, space_key, rel_dir, token):
+        if not token:
+            return False
+        try:
+            padded = token + "=" * (-len(token) % 4)
+            decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+            t_space, t_dir, exp_s, sig = decoded.rsplit("|", 3)
+            if t_space != space_key or t_dir != rel_dir:
+                return False
+            if int(exp_s) < int(time.time()):
+                return False
+            payload = f"{t_space}|{t_dir}|{exp_s}"
+            expected = hmac.new(self._get_folder_signer(), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+            return hmac.compare_digest(sig, expected)
+        except Exception:
+            return False
+
+    def extract_folder_tokens(self, headers, query_params):
+        tokens = []
+        hdr = (headers.get("X-Folder-Tokens") or "").strip()
+        if hdr:
+            tokens.extend([t.strip() for t in hdr.split(",") if t.strip()])
+        qtok = (query_params.get("ftok", [""])[0] or "").strip()
+        if qtok:
+            tokens.extend([t.strip() for t in qtok.split(",") if t.strip()])
+        return tokens
+
+    def get_locked_folders(self, space_key):
+        data = self._read_json(self._folder_locks_path(space_key))
+        return {
+            path: {"hint": rec.get("hint", ""), "created_at": rec.get("created_at", 0)}
+            for path, rec in data.items()
+            if isinstance(rec, dict) and rec.get("pin_hash")
+        }
+
+    def lock_folder(self, space_key, rel_dir, pin, hint=""):
+        clean_dir = clean_rel_path(rel_dir, allow_empty=False)
+        pin = (pin or "").strip()
+        if len(pin) < 3:
+            raise ValueError("Folder passcode must be at least 3 characters")
+        meta_path = self._folder_locks_path(space_key)
+        with self._lock:
+            data = self._read_json(meta_path)
+            data[clean_dir] = {
+                "pin_hash": _hash_secret(pin),
+                "hint": (hint or "").strip()[:80],
+                "created_at": time.time(),
+            }
+            self._write_json(meta_path, data)
+        return {"folder": clean_dir, "token": self._mint_folder_token(space_key, clean_dir)}
+
+    def unlock_folder(self, space_key, rel_dir, pin):
+        clean_dir = clean_rel_path(rel_dir, allow_empty=False)
+        data = self._read_json(self._folder_locks_path(space_key))
+        rec = data.get(clean_dir)
+        if not rec:
+            raise ValueError("Folder is not locked")
+        if not _verify_secret((pin or "").strip(), rec.get("pin_hash", "")):
+            raise PermissionError("Incorrect folder password or PIN")
+        return self._mint_folder_token(space_key, clean_dir)
+
+    def remove_folder_lock(self, space_key, rel_dir, pin):
+        clean_dir = clean_rel_path(rel_dir, allow_empty=False)
+        meta_path = self._folder_locks_path(space_key)
+        with self._lock:
+            data = self._read_json(meta_path)
+            rec = data.get(clean_dir)
+            if not rec:
+                return False
+            if not _verify_secret((pin or "").strip(), rec.get("pin_hash", "")):
+                raise PermissionError("Incorrect folder password or PIN")
+            del data[clean_dir]
+            self._write_json(meta_path, data)
+        return True
+
+    def recover_folder_lock(self, ctx, rel_dir, owner_pin="", recovery_code="", remove_lock=False, new_pin=""):
+        """Unlock/reset a locked folder when folder password was misplaced, using Owner authority/Recovery Key."""
+        clean_dir = clean_rel_path(rel_dir, allow_empty=False)
+        space_key = ctx["space_key"]
+        meta_path = self._folder_locks_path(space_key)
+
+        # Verify authority:
+        # 1. Valid recovery_code always works for recovery
+        # 2. Valid owner_pin works (if PIN is configured)
+        # 3. Authenticated owner session with no Owner PIN configured works directly
+        authorized = False
+        if recovery_code and self.verify_recovery_code(recovery_code):
+            authorized = True
+        elif self.is_owner_pin_protected():
+            if owner_pin and self.verify_owner_pin(owner_pin):
+                authorized = True
+        elif ctx["role"] == "owner":
+            authorized = True
+
+        if not authorized:
+            raise PermissionError("Provide your Owner PIN or Emergency Recovery Key to unlock this folder")
+
+        with self._lock:
+            data = self._read_json(meta_path)
+            if clean_dir not in data:
+                raise ValueError("Folder is not locked")
+            if remove_lock:
+                del data[clean_dir]
+                self._write_json(meta_path, data)
+                return {"removed": True, "token": ""}
+            if new_pin:
+                if len(new_pin.strip()) < 3:
+                    raise ValueError("New folder passcode must be at least 3 characters")
+                data[clean_dir]["pin_hash"] = _hash_secret(new_pin.strip())
+                data[clean_dir]["updated_at"] = time.time()
+                self._write_json(meta_path, data)
+
+        return {"removed": False, "token": self._mint_folder_token(space_key, clean_dir)}
+
+    def required_locked_ancestor(self, ctx, user_rel_path, tokens_list):
+        """Return (locked_rel_dir, hint) if accessing path requires a folder unlock token not present."""
+        if ctx["role"] == "share":
+            # Share links explicitly authorized by Owner stay accessible unless folder locked under owner
+            return None, ""
+        cleaned = clean_rel_path(user_rel_path, allow_empty=True)
+        if not cleaned:
+            return None, ""
+        locks = self.get_locked_folders(ctx["space_key"])
+        if not locks:
+            return None, ""
+        parts = cleaned.split("/")
+        cur = ""
+        for p in parts:
+            cur = f"{cur}/{p}" if cur else p
+            if cur in locks:
+                if not any(self.verify_folder_token(ctx["space_key"], cur, t) for t in tokens_list):
+                    return cur, locks[cur].get("hint", "")
+        return None, ""
 
     # --- Request Authorization ---
 
@@ -349,13 +585,13 @@ class AccessManager:
                 "share_info": None,
             }
 
-        if self.access_pin:
+        if self.is_owner_pin_protected():
             owner_sess = (headers.get("X-Owner-Session") or query_params.get("osess", [""])[0]).strip()
             if owner_sess and self.webauthn and self.webauthn.verify_owner_token(owner_sess):
                 pass
             else:
                 req_pin = (headers.get("X-Access-Pin") or query_params.get("pin", [""])[0]).strip()
-                if not hmac.compare_digest(req_pin, self.access_pin):
+                if not self.verify_owner_pin(req_pin):
                     return None
 
         return {

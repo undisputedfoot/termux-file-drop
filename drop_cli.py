@@ -159,6 +159,33 @@ def cmd_note(args):
         print("Clipboard note saved:", resp.read().decode("utf-8"))
 
 
+def cmd_recovery_key(args):
+    base_url, pin = resolve_conn(args)
+    wake_server(base_url)
+    headers = {"Content-Type": "application/json"}
+    if pin:
+        headers["X-Access-Pin"] = pin
+    req = urllib.request.Request(f"{base_url}/api/recovery/generate", data=b"{}", headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        out = json.loads(resp.read().decode("utf-8"))
+        print("Emergency Recovery Key (save this somewhere safe!):")
+        print("  ", out.get("recovery_code", ""))
+
+
+def cmd_reset_pin(args):
+    base_url, _ = resolve_conn(args)
+    wake_server(base_url)
+    data = json.dumps({"recovery_code": args.code, "new_pin": args.new_pin}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/api/auth/recover",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        print("Owner PIN reset:", resp.read().decode("utf-8"))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Termux Drop CLI & Cloud Sync")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -188,6 +215,15 @@ def main():
     p_note.add_argument("--url")
     p_note.add_argument("--pin")
 
+    p_rec = sub.add_parser("recovery-key", help="Generate a new Emergency Owner Recovery Key")
+    p_rec.add_argument("--url")
+    p_rec.add_argument("--pin")
+
+    p_rst = sub.add_parser("reset-pin", help="Reset forgotten Owner PIN using Emergency Recovery Key")
+    p_rst.add_argument("--code", required=True)
+    p_rst.add_argument("--new-pin", required=True)
+    p_rst.add_argument("--url")
+
     args = parser.parse_args()
     if args.cmd == "config":
         save_config(args.url, args.pin)
@@ -199,6 +235,10 @@ def main():
         cmd_backup(args)
     elif args.cmd == "note":
         cmd_note(args)
+    elif args.cmd == "recovery-key":
+        cmd_recovery_key(args)
+    elif args.cmd == "reset-pin":
+        cmd_reset_pin(args)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ from storage import (
 from auth import AccessManager
 from workspace import WorkspaceFeatures, WebhookManager
 from webauthn import WebAuthnManager
+import doc_tools
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -218,7 +219,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
             self.send_json(
                 {
                     "error": "Authentication required",
-                    "pin_required": bool(ACCESS_PIN),
+                    "pin_required": AUTH.is_owner_pin_protected(),
+                    "has_recovery_code": AUTH.has_recovery_code(),
                     "allow_guest_spaces": ALLOW_GUEST_SPACES,
                     "has_passkeys": WEBAUTHN.has_passkeys(),
                     "share_password_required": AUTH.is_share_password_locked(self.headers, qs),
@@ -227,6 +229,47 @@ class FileShareHandler(BaseHTTPRequestHandler):
             )
             return None, qs
         return ctx, qs
+
+    def _check_folder_lock(self, ctx, qs, view, user_rel_path, respond=True):
+        """Enforce Locked Folders for `files` view. Returns (locked_dir, hint) or (None, '')."""
+        if view != "files" or ctx["role"] == "share":
+            return None, ""
+        tokens = AUTH.extract_folder_tokens(self.headers, qs)
+        locked_dir, hint = AUTH.required_locked_ancestor(ctx, user_rel_path, tokens)
+        if locked_dir and respond:
+            self.send_json(
+                {"error": "Folder is locked", "locked_folder": locked_dir, "hint": hint},
+                423,
+            )
+        return locked_dir, hint
+
+    def _save_generated_bytes(self, ctx, view, dir_rel, filename, raw_bytes):
+        """Save generated/converted document bytes into workspace and emit live update."""
+        safe_name = clean_rel_path(filename, allow_empty=False).rsplit("/", 1)[-1]
+        base_dir = clean_rel_path(dir_rel, allow_empty=True)
+        rel_out = join_rel(base_dir, safe_name) if base_dir else safe_name
+        target = self._resolve_target(ctx, rel_out, view=view, allow_empty=False)
+        self._snapshot_before_overwrite(ctx, view, target)
+        STORAGE.save_bytes(target, raw_bytes)
+        m_scope, m_path = self._meta_scope_for(ctx, view, target)
+        FEATURES.log_activity(m_scope, ctx["space_name"], "created doc", m_path)
+        FEATURES.events.publish(m_scope, "files_updated", {"action": "doc", "path": m_path})
+        return self._strip_scope(ctx, target, view=view), len(raw_bytes)
+
+    def _read_workspace_bytes(self, ctx, qs, view, raw_rel, max_bytes=25 * 1024 * 1024):
+        """Read a workspace file into memory safely after folder-lock verification."""
+        locked_dir, _ = self._check_folder_lock(ctx, qs, view, raw_rel, respond=True)
+        if locked_dir:
+            return None, None, None
+        target = self._resolve_target(ctx, raw_rel, view=view, allow_empty=False)
+        raw = STORAGE.read_bytes(target)
+        if raw is None:
+            self.send_json({"error": "File not found"}, 404)
+            return None, None, None
+        if len(raw) > max_bytes:
+            self.send_json({"error": f"File exceeds {max_bytes // (1024 * 1024)} MB studio limit"}, 413)
+            return None, None, None
+        return target, raw, self._strip_scope(ctx, target, view=view)
 
     def _meta_scope_for(self, ctx, view, full_path):
         """Return (meta_space_key, meta_item_rel_path) for storing stars/reactions/comments."""
@@ -299,6 +342,10 @@ class FileShareHandler(BaseHTTPRequestHandler):
 
     def _serve_file_stream(self, ctx, qs, raw_path, inline=False):
         view = qs.get("view", ["files"])[0]
+        locked_dir, hint = self._check_folder_lock(ctx, qs, view, raw_path, respond=False)
+        if locked_dir:
+            self.send_json({"error": "Folder is locked", "locked_folder": locked_dir, "hint": hint}, 423)
+            return
         try:
             target = self._resolve_target(ctx, raw_path, view=view, allow_empty=False)
             if ctx["role"] == "owner" and view == "guests" and target == "_guests":
@@ -388,9 +435,14 @@ class FileShareHandler(BaseHTTPRequestHandler):
         file_pairs = []
         seen_arc = set()
         try:
+            tokens = AUTH.extract_folder_tokens(self.headers, qs)
             for raw in paths_list:
                 target = self._resolve_target(ctx, raw, view=view, allow_empty=False)
                 for storage_rel, arc_rel in STORAGE.list_recursive_files(target):
+                    rel_in_space = self._strip_scope(ctx, storage_rel, view=view)
+                    locked_anc, _ = AUTH.required_locked_ancestor(ctx, rel_in_space, tokens) if (view == "files" and ctx["role"] != "share") else (None, "")
+                    if locked_anc:
+                        continue
                     candidate = arc_rel
                     idx = 1
                     while candidate in seen_arc:
@@ -406,10 +458,20 @@ class FileShareHandler(BaseHTTPRequestHandler):
 
     def _enrich_items(self, ctx, view, raw_items):
         meta_cache = {}
+        locks_map = AUTH.get_locked_folders(ctx["space_key"]) if (view == "files" and ctx["role"] != "share") else {}
+        tokens = AUTH.extract_folder_tokens(self.headers, {}) if locks_map else []
         items = []
         for item in raw_items:
             item_copy = dict(item)
-            item_copy["path"] = self._strip_scope(ctx, item["path"], view=view)
+            rel_in_space = self._strip_scope(ctx, item["path"], view=view)
+            item_copy["path"] = rel_in_space
+            if item.get("is_dir") and rel_in_space in locks_map:
+                item_copy["locked"] = True
+                item_copy["lock_hint"] = locks_map[rel_in_space].get("hint", "")
+                item_copy["unlocked"] = any(AUTH.verify_folder_token(ctx["space_key"], rel_in_space, t) for t in tokens)
+            else:
+                item_copy["locked"] = False
+                item_copy["unlocked"] = True
             m_scope, m_path = self._meta_scope_for(ctx, view, item["path"])
             if m_scope not in meta_cache:
                 meta_cache[m_scope] = FEATURES.get_item_meta_map(m_scope)
@@ -451,6 +513,12 @@ class FileShareHandler(BaseHTTPRequestHandler):
         if path == "/extras.js":
             self.send_static("extras.js", "application/javascript; charset=utf-8")
             return
+        if path == "/docstudio.js":
+            self.send_static("docstudio.js", "application/javascript; charset=utf-8")
+            return
+        if path == "/manual.js":
+            self.send_static("manual.js", "application/javascript; charset=utf-8")
+            return
         if path == "/manifest.webmanifest":
             self.send_static("manifest.webmanifest", "application/manifest+json; charset=utf-8")
             return
@@ -466,7 +534,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
             if ctx is None:
                 self.send_json({
                     "authorized": False,
-                    "pin_required": bool(ACCESS_PIN),
+                    "pin_required": AUTH.is_owner_pin_protected(),
+                    "has_recovery_code": AUTH.has_recovery_code(),
                     "allow_guest_spaces": ALLOW_GUEST_SPACES,
                     "has_passkeys": WEBAUTHN.has_passkeys(),
                     "share_password_required": AUTH.is_share_password_locked(self.headers, qs),
@@ -478,7 +547,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 "role": ctx["role"],
                 "read_only": ctx["read_only"],
                 "space_name": ctx["space_name"],
-                "pin_required": bool(ACCESS_PIN),
+                "pin_required": AUTH.is_owner_pin_protected(),
+                "has_recovery_code": AUTH.has_recovery_code(),
                 "allow_guest_spaces": ALLOW_GUEST_SPACES,
                 "has_passkeys": WEBAUTHN.has_passkeys(),
                 "share_info": ctx["share_info"],
@@ -538,6 +608,10 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 return
 
             req_dir = qs.get("dir", [""])[0]
+            if req_dir:
+                locked_dir, _ = self._check_folder_lock(ctx, qs, view, req_dir, respond=True)
+                if locked_dir:
+                    return
             try:
                 if ctx["role"] == "share" and ctx["share_info"]["type"] == "file":
                     target_file = ctx["share_info"]["path"]
@@ -608,6 +682,13 @@ class FileShareHandler(BaseHTTPRequestHandler):
                         else:
                             by_path[cm["path"]] = cm
                 items = self._enrich_items(ctx, view, list(by_path.values()))
+                if view == "files" and ctx["role"] != "share":
+                    tokens = AUTH.extract_folder_tokens(self.headers, qs)
+                    items = [
+                        it for it in items
+                        if AUTH.required_locked_ancestor(ctx, it["path"], tokens)[0] is None
+                        or AUTH.required_locked_ancestor(ctx, it["path"], tokens)[0] == it["path"]
+                    ]
                 self.send_json({"files": items, "query": q})
             except Exception as err:
                 self.send_json({"error": str(err)}, 500)
@@ -620,10 +701,12 @@ class FileShareHandler(BaseHTTPRequestHandler):
             try:
                 include_res = ctx["role"] == "guest"
                 stats = STORAGE.walk_file_stats(ctx["scope_prefix"], include_reserved=include_res)
-                pairs = [
-                    (rel_path, self._strip_scope(ctx, rel_path, view="files"))
-                    for rel_path, _ in stats
-                ]
+                tokens = AUTH.extract_folder_tokens(self.headers, qs)
+                pairs = []
+                for rel_path, _ in stats:
+                    arc = self._strip_scope(ctx, rel_path, view="files")
+                    if AUTH.required_locked_ancestor(ctx, arc, tokens)[0] is None:
+                        pairs.append((rel_path, arc))
                 self._stream_zip_pairs(pairs, "termux-drop-backup.zip")
             except Exception as err:
                 self.send_json({"error": str(err)}, 500)
@@ -656,6 +739,36 @@ class FileShareHandler(BaseHTTPRequestHandler):
             if not self._require_owner(ctx):
                 return
             self.send_json({"guests": AUTH.list_guest_spaces()})
+            return
+
+        if path == "/api/doc/meta":
+            view = qs.get("view", ["files"])[0]
+            raw_rel = qs.get("path", [""])[0]
+            try:
+                target, raw, rel_clean = self._read_workspace_bytes(ctx, qs, view, raw_rel)
+                if raw is None:
+                    return
+                meta = doc_tools.inspect_metadata(os.path.basename(target), raw)
+                self.send_json({"path": rel_clean, "size": len(raw), "meta": meta})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/doc/pdf-info":
+            view = qs.get("view", ["files"])[0]
+            raw_rel = qs.get("path", [""])[0]
+            try:
+                target, raw, rel_clean = self._read_workspace_bytes(ctx, qs, view, raw_rel)
+                if raw is None:
+                    return
+                info = doc_tools.get_pdf_info(raw)
+                self.send_json({"path": rel_clean, **info})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
             return
 
         if path == "/api/notes":
@@ -747,6 +860,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
 
         view = qs.get("view", ["files"])[0]
         raw_path = qs.get("path", [""])[0]
+        if self._check_folder_lock(ctx, qs, view, raw_path, respond=True)[0]:
+            return
         try:
             target = self._resolve_target(ctx, raw_path, view=view, allow_empty=False)
             content_length = int(self.headers.get("Content-Length", -1))
@@ -810,6 +925,22 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(err)}, 400)
             return
 
+        if path == "/api/auth/recover":
+            try:
+                body = self.read_json_body()
+                AUTH.verify_and_reset_owner_pin(
+                    body.get("recovery_code", ""),
+                    body.get("new_pin", ""),
+                )
+                self.send_json({"status": "ok"})
+            except PermissionError as err:
+                self.send_json({"error": str(err)}, 403)
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
         if path == "/api/guest/auth":
             try:
                 body = self.read_json_body()
@@ -844,6 +975,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 body = self.read_json_body()
                 view = body.get("view", "files")
                 raw_path = body.get("path", "")
+                if self._check_folder_lock(ctx, qs, view, raw_path, respond=True)[0]:
+                    return
                 size = int(body.get("size", 0) or 0)
                 target = self._resolve_target(ctx, raw_path, view=view, allow_empty=False)
                 if not self._check_guest_quota(ctx, size):
@@ -884,6 +1017,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 return
             view = qs.get("view", ["files"])[0]
             rel_dir = qs.get("dir", [""])[0]
+            if self._check_folder_lock(ctx, qs, view, rel_dir, respond=True)[0]:
+                return
             content_type = self.headers.get("Content-Type", "")
             if not content_type.startswith("multipart/form-data"):
                 self.send_json({"error": "Expected multipart/form-data"}, 400)
@@ -922,6 +1057,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
             try:
                 body = self.read_json_body()
                 view = body.get("view", "files")
+                if self._check_folder_lock(ctx, qs, view, body.get("path", ""), respond=True)[0]:
+                    return
                 target = self._resolve_target(ctx, body.get("path", ""), view=view, allow_empty=False)
                 m_scope, m_path = self._meta_scope_for(ctx, view, target)
                 reacts = FEATURES.add_reaction(m_scope, m_path, body.get("emoji", ""), actor=ctx["space_name"])
@@ -936,6 +1073,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
             try:
                 body = self.read_json_body()
                 view = body.get("view", "files")
+                if self._check_folder_lock(ctx, qs, view, body.get("path", ""), respond=True)[0]:
+                    return
                 target = self._resolve_target(ctx, body.get("path", ""), view=view, allow_empty=False)
                 m_scope, m_path = self._meta_scope_for(ctx, view, target)
                 author = body.get("author") or ctx["space_name"]
@@ -977,6 +1116,39 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(err)}, 400)
             return
 
+        if path == "/api/folder/unlock":
+            try:
+                body = self.read_json_body()
+                if ctx["role"] == "share":
+                    raise PermissionError("Folder unlock is not available on share links")
+                token = AUTH.unlock_folder(ctx["space_key"], body.get("path", ""), body.get("pin", ""))
+                self.send_json({"status": "ok", "folder": clean_rel_path(body.get("path", "")), "token": token})
+            except PermissionError as err:
+                self.send_json({"error": str(err)}, 403)
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
+        if path == "/api/folder/recover-lock":
+            try:
+                body = self.read_json_body()
+                if ctx["role"] == "share":
+                    raise PermissionError("Not available on share links")
+                res = AUTH.recover_folder_lock(
+                    ctx,
+                    body.get("path", ""),
+                    owner_pin=body.get("owner_pin", ""),
+                    recovery_code=body.get("recovery_code", ""),
+                    remove_lock=bool(body.get("remove_lock", False)),
+                    new_pin=body.get("new_pin", ""),
+                )
+                self.send_json({"status": "ok", "folder": clean_rel_path(body.get("path", "")), **res})
+            except PermissionError as err:
+                self.send_json({"error": str(err)}, 403)
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
         if not self._require_writable(ctx):
             return
 
@@ -984,6 +1156,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
             try:
                 body = self.read_json_body()
                 view = body.get("view", "files")
+                if self._check_folder_lock(ctx, qs, view, body.get("path", ""), respond=True)[0]:
+                    return
                 target = self._resolve_target(ctx, body.get("path", ""), view=view, allow_empty=False)
                 STORAGE.create_folder(target)
                 m_scope, m_path = self._meta_scope_for(ctx, view, target)
@@ -1000,6 +1174,11 @@ class FileShareHandler(BaseHTTPRequestHandler):
             try:
                 body = self.read_json_body()
                 view = body.get("view", "files")
+                qs_local = urllib.parse.parse_qs(parsed.query)
+                if self._check_folder_lock(ctx, qs_local, view, body.get("src", ""), respond=True)[0]:
+                    return
+                if self._check_folder_lock(ctx, qs_local, view, body.get("dst", ""), respond=True)[0]:
+                    return
                 src = self._resolve_target(ctx, body.get("src", ""), view=view, allow_empty=False)
                 dst = self._resolve_target(ctx, body.get("dst", ""), view=view, allow_empty=False)
                 STORAGE.move_item(src, dst)
@@ -1023,6 +1202,10 @@ class FileShareHandler(BaseHTTPRequestHandler):
             try:
                 body = self.read_json_body()
                 view = body.get("view", "files")
+                qs_local = urllib.parse.parse_qs(parsed.query)
+                for p in body.get("paths", []):
+                    if self._check_folder_lock(ctx, qs_local, view, p, respond=True)[0]:
+                        return
                 deleted = []
                 trashed = []
                 for p in body.get("paths", []):
@@ -1075,6 +1258,8 @@ class FileShareHandler(BaseHTTPRequestHandler):
             try:
                 body = self.read_json_body()
                 view = body.get("view", "files")
+                if self._check_folder_lock(ctx, qs, view, body.get("path", ""), respond=True)[0]:
+                    return
                 target = self._resolve_target(ctx, body.get("path", ""), view=view, allow_empty=False)
                 m_scope, m_path = self._meta_scope_for(ctx, view, target)
                 starred = FEATURES.toggle_star(m_scope, m_path, actor=ctx["space_name"])
@@ -1154,6 +1339,190 @@ class FileShareHandler(BaseHTTPRequestHandler):
                     burn_file=bool(body.get("burn_file", False)),
                 )
                 self.send_json({"status": "ok", "share": rec})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/recovery/generate":
+            if not self._require_owner(ctx):
+                return
+            code = AUTH.generate_recovery_code()
+            self.send_json({"status": "ok", "recovery_code": code})
+            return
+
+        if path == "/api/guests/reset-pin":
+            if not self._require_owner(ctx):
+                return
+            try:
+                body = self.read_json_body()
+                AUTH.reset_guest_pin(body.get("slug", ""), body.get("new_pin", ""))
+                self.send_json({"status": "ok"})
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
+        if path == "/api/folder/lock":
+            try:
+                body = self.read_json_body()
+                target = self._resolve_target(ctx, body.get("path", ""), view="files", allow_empty=False)
+                if not STORAGE.is_dir(target):
+                    raise ValueError("Selected path is not a folder")
+                res = AUTH.lock_folder(ctx["space_key"], body.get("path", ""), body.get("pin", ""), hint=body.get("hint", ""))
+                self.send_json({"status": "ok", **res})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/folder/remove-lock":
+            try:
+                body = self.read_json_body()
+                removed = AUTH.remove_folder_lock(ctx["space_key"], body.get("path", ""), body.get("pin", ""))
+                self.send_json({"status": "ok", "removed": removed})
+            except PermissionError as err:
+                self.send_json({"error": str(err)}, 403)
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
+        if path == "/api/doc/strip-meta":
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                qs_local = urllib.parse.parse_qs(parsed.query)
+                target, raw, rel_clean = self._read_workspace_bytes(ctx, qs_local, view, body.get("path", ""))
+                if raw is None:
+                    return
+                cleaned = doc_tools.strip_metadata(os.path.basename(target), raw)
+                dir_rel = rel_clean.rsplit("/", 1)[0] if "/" in rel_clean else ""
+                orig_name = rel_clean.rsplit("/", 1)[-1]
+                out_name = body.get("out_name") or (orig_name if body.get("overwrite") else f"clean_{orig_name}")
+                saved_path, saved_size = self._save_generated_bytes(ctx, view, dir_rel, out_name, cleaned)
+                new_meta = doc_tools.inspect_metadata(out_name, cleaned)
+                self.send_json({"status": "ok", "path": saved_path, "size": saved_size, "meta": new_meta})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/doc/pdf-edit":
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                qs_local = urllib.parse.parse_qs(parsed.query)
+                target, raw, rel_clean = self._read_workspace_bytes(ctx, qs_local, view, body.get("path", ""))
+                if raw is None:
+                    return
+                edited = doc_tools.edit_pdf(
+                    raw,
+                    keep_pages=body.get("keep_pages"),
+                    rotate_all=int(body.get("rotate_all", 0) or 0),
+                    page_rotations=body.get("page_rotations") or {},
+                    watermark=body.get("watermark", ""),
+                )
+                dir_rel = rel_clean.rsplit("/", 1)[0] if "/" in rel_clean else ""
+                orig_name = rel_clean.rsplit("/", 1)[-1]
+                stem = orig_name[:-4] if orig_name.lower().endswith(".pdf") else orig_name
+                out_name = body.get("out_name") or (orig_name if body.get("overwrite") else f"{stem}_edited.pdf")
+                if not out_name.lower().endswith(".pdf"):
+                    out_name += ".pdf"
+                saved_path, saved_size = self._save_generated_bytes(ctx, view, dir_rel, out_name, edited)
+                self.send_json({"status": "ok", "path": saved_path, "size": saved_size})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/doc/pdf-merge":
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                qs_local = urllib.parse.parse_qs(parsed.query)
+                paths_list = body.get("paths") or []
+                if len(paths_list) < 2:
+                    raise ValueError("Select at least 2 PDF files to merge")
+                blobs = []
+                first_dir = ""
+                for idx, rel in enumerate(paths_list):
+                    _, raw, rel_clean = self._read_workspace_bytes(ctx, qs_local, view, rel)
+                    if raw is None:
+                        return
+                    if idx == 0:
+                        first_dir = rel_clean.rsplit("/", 1)[0] if "/" in rel_clean else ""
+                    blobs.append(raw)
+                merged = doc_tools.merge_pdfs(blobs)
+                dir_rel = body.get("dir", first_dir)
+                out_name = body.get("out_name") or "merged_document.pdf"
+                if not out_name.lower().endswith(".pdf"):
+                    out_name += ".pdf"
+                saved_path, saved_size = self._save_generated_bytes(ctx, view, dir_rel, out_name, merged)
+                self.send_json({"status": "ok", "path": saved_path, "size": saved_size})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/doc/convert":
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                mode = (body.get("mode") or "").strip().lower()
+                qs_local = urllib.parse.parse_qs(parsed.query)
+
+                if mode == "pdf_to_docx":
+                    target, raw, rel_clean = self._read_workspace_bytes(ctx, qs_local, view, body.get("path", ""))
+                    if raw is None:
+                        return
+                    out_bytes = doc_tools.pdf_to_docx(raw)
+                    dir_rel = rel_clean.rsplit("/", 1)[0] if "/" in rel_clean else ""
+                    stem = os.path.splitext(rel_clean.rsplit("/", 1)[-1])[0]
+                    out_name = body.get("out_name") or f"{stem}.docx"
+                    if not out_name.lower().endswith(".docx"):
+                        out_name += ".docx"
+                    saved_path, saved_size = self._save_generated_bytes(ctx, view, dir_rel, out_name, out_bytes)
+                    self.send_json({"status": "ok", "path": saved_path, "size": saved_size})
+                elif mode == "docx_to_pdf":
+                    target, raw, rel_clean = self._read_workspace_bytes(ctx, qs_local, view, body.get("path", ""))
+                    if raw is None:
+                        return
+                    stem = os.path.splitext(rel_clean.rsplit("/", 1)[-1])[0]
+                    out_bytes = doc_tools.docx_to_pdf(raw, title=body.get("title") or stem)
+                    dir_rel = rel_clean.rsplit("/", 1)[0] if "/" in rel_clean else ""
+                    out_name = body.get("out_name") or f"{stem}.pdf"
+                    if not out_name.lower().endswith(".pdf"):
+                        out_name += ".pdf"
+                    saved_path, saved_size = self._save_generated_bytes(ctx, view, dir_rel, out_name, out_bytes)
+                    self.send_json({"status": "ok", "path": saved_path, "size": saved_size})
+                elif mode == "docx_to_text":
+                    _, raw, _ = self._read_workspace_bytes(ctx, qs_local, view, body.get("path", ""))
+                    if raw is None:
+                        return
+                    self.send_json({"status": "ok", "text": doc_tools.docx_to_text(raw)})
+                elif mode == "text_to_pdf":
+                    title = (body.get("title") or "").strip()
+                    out_bytes = doc_tools.text_to_pdf(body.get("text", ""), title=title)
+                    out_name = body.get("out_name") or ((title or "document") + ".pdf")
+                    if not out_name.lower().endswith(".pdf"):
+                        out_name += ".pdf"
+                    saved_path, saved_size = self._save_generated_bytes(ctx, view, body.get("dir", ""), out_name, out_bytes)
+                    self.send_json({"status": "ok", "path": saved_path, "size": saved_size})
+                elif mode == "text_to_docx":
+                    title = (body.get("title") or "").strip()
+                    txt = (f"# {title}\n\n" if title else "") + (body.get("text", "") or "")
+                    out_bytes = doc_tools.build_docx_from_pages([txt])
+                    out_name = body.get("out_name") or ((title or "document") + ".docx")
+                    if not out_name.lower().endswith(".docx"):
+                        out_name += ".docx"
+                    saved_path, saved_size = self._save_generated_bytes(ctx, view, body.get("dir", ""), out_name, out_bytes)
+                    self.send_json({"status": "ok", "path": saved_path, "size": saved_size})
+                else:
+                    raise ValueError(f"Unsupported conversion mode: {mode}")
             except (ValueError, PermissionError) as err:
                 self.send_json({"error": str(err)}, 400)
             except Exception as err:

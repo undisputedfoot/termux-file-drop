@@ -23,6 +23,15 @@
                     <span class="pill-bar hidden" id="storageBarWrap"><span class="pill-bar-fill" id="storageBarFill"></span></span>
                 </span>
                 <button class="btn btn-sm hidden" id="installAppBtn">📲 Install App</button>
+                <div class="accent-dots" id="accentControls" title="Theme Accent & Celebration FX">
+                    <button type="button" class="accent-dot" data-accent="sky" style="background:#38bdf8" title="Sky"></button>
+                    <button type="button" class="accent-dot" data-accent="emerald" style="background:#10b981" title="Emerald"></button>
+                    <button type="button" class="accent-dot" data-accent="purple" style="background:#a855f7" title="Purple"></button>
+                    <button type="button" class="accent-dot" data-accent="amber" style="background:#f59e0b" title="Amber"></button>
+                    <button type="button" class="accent-dot" data-accent="rose" style="background:#fb7185" title="Rose"></button>
+                    <button type="button" class="btn btn-sm" id="funFxBtn" style="padding:2px 6px;border:none;background:transparent" title="Toggle Celebration Confetti & Sounds">🎉</button>
+                </div>
+                <button class="btn btn-sm" id="openGuideBtn" title="User Manual & Interactive Tour">📖 Guide</button>
                 <button class="btn btn-sm" id="scanQrBtn" title="Scan QR Link">📷 Scan QR</button>
                 <button class="btn btn-sm" id="themeBtn" title="Toggle Dark/Light Theme">☀️ Light</button>
                 <button class="btn btn-sm hidden" id="switchSpaceBtn">Switch Space</button>
@@ -57,6 +66,7 @@
                         <input type="password" id="ownerPinInput" class="input" placeholder="Enter Owner PIN...">
                         <button class="btn btn-primary" id="ownerUnlockBtn">Unlock My Files</button>
                         <button class="btn hidden" id="passkeyLoginBtn">👆 Unlock with Fingerprint / FaceID</button>
+                        <button class="btn btn-sm" id="forgotOwnerPinBtn" style="align-self:flex-start;margin-top:4px">🗝️ Misplaced PIN? Recover Access</button>
                     </div>
                 </div>
 
@@ -111,6 +121,8 @@
                         <button class="btn btn-sm" id="voiceNoteBtn">🎙️ Voice Note</button>
                         <button class="btn btn-sm" id="scanPdfBtn">📷 Scan to PDF</button>
                         <button class="btn btn-sm" id="newTextFileBtn">📝 New Text / MD</button>
+                        <button class="btn btn-sm" id="docStudioQuickBtn">🔄 PDF / Doc Studio</button>
+                        <button class="btn btn-sm" id="mergePdfQuickBtn">🔗 Merge PDFs</button>
                         <button class="btn btn-sm" id="coDrawBtn">🎨 Co-Draw</button>
                     </div>
                     <div class="quick-group">
@@ -290,6 +302,19 @@
 
                     <div class="card">
                         <div class="card-title">
+                            <span>🆘 Emergency Owner Recovery Key</span>
+                            <button class="btn btn-sm btn-primary" id="genRecoveryKeyBtn">Generate / Rotate Key</button>
+                        </div>
+                        <p style="font-size:0.83rem;color:var(--dim);margin-bottom:8px">
+                            Misplaced your Owner PIN or locked a folder and forgot its password? Generate an offline Recovery Key (<code>DROP-XXXX-XXXX-XXXX</code>) and keep it safe. It stays hashed on the server so strangers cannot unlock your vault.
+                        </p>
+                        <div id="recoveryKeyStatus" class="banner info-banner" style="font-size:0.82rem">
+                            Checking recovery status...
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-title">
                             <span>🔔 Instant Webhook Alerts (Free)</span>
                             <button class="btn btn-sm" id="testWebhookBtn">Send Test</button>
                         </div>
@@ -319,6 +344,9 @@
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
                     <button class="btn btn-sm hidden" id="watchPartyBtn">🎉 Watch Party</button>
                     <button class="btn btn-sm hidden" id="annotateBtn">🎨 Annotate</button>
+                    <button class="btn btn-sm hidden" id="metaFileBtn">🕵️ Metadata</button>
+                    <button class="btn btn-sm hidden" id="pdfEditBtn">📄 Edit PDF</button>
+                    <button class="btn btn-sm hidden" id="convertDocBtn">🔄 Convert</button>
                     <button class="btn btn-sm hidden" id="versionsBtn">🕰️ Versions</button>
                     <button class="btn btn-sm hidden" id="askAiBtn">✨ Ask AI</button>
                     <button class="btn btn-sm hidden" id="editFileBtn">✏️ Edit</button>
@@ -355,6 +383,8 @@
     <script src="/crypto.js"></script>
     <script src="/p2p.js"></script>
     <script src="/extras.js"></script>
+    <script src="/docstudio.js"></script>
+    <script src="/manual.js"></script>
     <script src="/app.js"></script>
 </body>
 </html>

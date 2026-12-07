@@ -3,6 +3,11 @@
 A zero-dependency file-sharing server in pure Python supporting local offline Wi-Fi/Hotspot sharing, Cloudflare Tunnel, and free 24/7 cloud hosting (Render / Hugging Face Spaces + Supabase Storage).
 
 ## ✨ Features
+- **Metadata Inspector & 1-Click Scrubber (`🕵️`):** Inspect hidden EXIF, GPS location, camera, author, and Office XML tags inside JPEGs, PNGs, PDFs, `.docx`, `.pptx`, and `.xlsx`, and strip all tracking metadata in one click.
+- **Visual PDF Studio (`📄`) & Merge (`🔗`):** Delete or keep pages, reorder pages, rotate pages, add custom watermark stamps, and merge multiple PDFs — 100% pure Python stdlib.
+- **PDF ↔ Word (`.docx`) Converter & Composer (`🔄`):** Convert PDFs to `.docx`, `.docx` back to PDF, extract Word text, or compose formatted text/Markdown directly into `.pdf` or `.docx`.
+- **Locked Folders + PIN Recovery (`🔒` / `🗝️`):** Password-protect individual folders with optional hints, recover misplaced folder locks via Owner PIN or an **Emergency Recovery Key (`DROP-XXXX-XXXX-XXXX`)**, reset misplaced Owner PINs, and reset Guest Space passcodes.
+- **Interactive User Manual & Fun Personalization (`📖` / `🎉`):** Searchable built-in User Manual, step-by-step Interactive Guided Tour, 5 accent color themes, and celebratory confetti + optional WebAudio sound FX.
 - **Biometric Passkeys (Fingerprint / FaceID):** Zero-dependency WebAuthn (ES256 P-256) login in **⚙️ Settings** so you can unlock your Owner Vault with 1 tap without typing your PIN.
 - **File Time Machine (Version History):** Automatic snapshots whenever files are overwritten, with 1-click **Restore** or download of older versions (`🕰️ Versions`).
 - **Full-Text Search + Free Gemini AI Q&A:** Search *inside* text, Markdown, code, and PDFs (`🔎 Inside Files`), plus optional browser-side Gemini API Q&A (`✨ Ask AI`) using your own free key.

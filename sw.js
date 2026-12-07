@@ -1,5 +1,5 @@
-const CACHE_NAME = 'termux-drop-shell-v3';
-const SHELL_ASSETS = ['/', '/styles.css', '/app.js', '/qr.js', '/crypto.js', '/p2p.js', '/extras.js', '/icon.svg', '/manifest.webmanifest'];
+const CACHE_NAME = 'termux-drop-shell-v4';
+const SHELL_ASSETS = ['/', '/styles.css', '/app.js', '/qr.js', '/crypto.js', '/p2p.js', '/extras.js', '/docstudio.js', '/manual.js', '/icon.svg', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
     event.waitUntil(
