@@ -296,10 +296,24 @@
         };
     }
 
-    // --- Session & Auth ---
+    // --- Session & Auth (with Smart Cold-Start Wake Banner) ---
+    let wakeAttempt = 0;
+    let wakeTimer = null;
+
+    $('retryWakeBtn').onclick = () => {
+        clearTimeout(wakeTimer);
+        initSession();
+    };
+
     async function initSession() {
+        clearTimeout(wakeTimer);
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 10000);
         try {
-            const res = await fetch('/api/session', { headers: authHeaders() });
+            const res = await fetch('/api/session', { headers: authHeaders(), signal: ctrl.signal });
+            clearTimeout(tid);
+            wakeAttempt = 0;
+            $('wakeBanner').classList.add('hidden');
             const sess = await res.json();
             updateStoragePill(sess.storage);
 
@@ -340,7 +354,11 @@
             connectLiveSync();
             await loadCurrentView();
         } catch (err) {
-            showToast('Unable to reach server');
+            clearTimeout(tid);
+            wakeAttempt += 1;
+            $('wakeBanner').classList.remove('hidden');
+            $('wakeStatusText').textContent = `Waking up cloud server (attempt ${wakeAttempt})... Render free tier sleeps after inactivity and usually responds within 30–50 seconds.`;
+            wakeTimer = setTimeout(initSession, 3500);
         }
     }
 
@@ -496,11 +514,17 @@
     }
     $('refreshIpBtn').onclick = fetchFiles;
 
-    // --- Files & Folders ---
+    // --- Files & Folders + Global Search ---
+    let searchTimer = null;
+
     async function fetchFiles() {
         try {
-            const params = new URLSearchParams({ dir: state.currentDir, view: state.view });
-            const res = await fetch(`/api/files?${params}`, { headers: authHeaders() });
+            const isGlobal = $('globalSearchChk')?.checked && state.search.trim().length > 0;
+            const params = isGlobal
+                ? new URLSearchParams({ q: state.search.trim(), view: state.view })
+                : new URLSearchParams({ dir: state.currentDir, view: state.view });
+            const endpoint = isGlobal ? '/api/search' : '/api/files';
+            const res = await fetch(`${endpoint}?${params}`, { headers: authHeaders() });
             if (res.status === 401) {
                 initSession();
                 return;
@@ -509,8 +533,8 @@
             if (!res.ok) return showToast(data.error || 'Error loading files');
             state.items = data.files || [];
             state.selected.clear();
-            updateStoragePill(data.storage);
-            renderLocalUrls(data.local_urls || []);
+            if (data.storage) updateStoragePill(data.storage);
+            if (data.local_urls) renderLocalUrls(data.local_urls);
             renderBreadcrumbs();
             renderItems();
         } catch (err) {
@@ -690,8 +714,9 @@
 
         const nameBtn = document.createElement('button');
         nameBtn.className = 'file-name';
-        nameBtn.textContent = item.name;
-        nameBtn.title = item.name;
+        const isGlobal = $('globalSearchChk')?.checked && state.search.trim().length > 0;
+        nameBtn.textContent = isGlobal ? item.path : item.name;
+        nameBtn.title = item.path;
         nameBtn.onclick = () => openItem(item);
 
         const meta = document.createElement('div');
@@ -744,8 +769,9 @@
 
         const nameBtn = document.createElement('button');
         nameBtn.className = 'file-name';
-        nameBtn.textContent = item.name;
-        nameBtn.title = item.name;
+        const isGlobal = $('globalSearchChk')?.checked && state.search.trim().length > 0;
+        nameBtn.textContent = isGlobal ? item.path : item.name;
+        nameBtn.title = item.path;
         nameBtn.onclick = () => openItem(item);
 
         card.appendChild(top);
@@ -819,7 +845,15 @@
 
     $('searchInput').addEventListener('input', (e) => {
         state.search = e.target.value;
-        renderItems();
+        if ($('globalSearchChk').checked) {
+            clearTimeout(searchTimer);
+            searchTimer = setTimeout(fetchFiles, 260);
+        } else {
+            renderItems();
+        }
+    });
+    $('globalSearchChk').addEventListener('change', () => {
+        fetchFiles();
     });
     $('sortSelect').addEventListener('change', (e) => {
         state.sortBy = e.target.value;
@@ -1660,6 +1694,28 @@
         }
     }
     $('refreshAnalyticsBtn').onclick = loadAnalytics;
+    $('backupZipBtn').onclick = async () => {
+        showToast('Building full vault backup ZIP...');
+        try {
+            const res = await fetch('/api/backup', { headers: authHeaders() });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                return showToast(err.error || 'Backup failed');
+            }
+            const blob = await res.blob();
+            const u = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = u;
+            a.download = stampName('termux-drop-backup', 'zip');
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(u);
+            showToast('Backup downloaded!');
+        } catch {
+            showToast('Error downloading backup');
+        }
+    };
 
     // --- Trash Bin ---
     async function loadTrash() {
@@ -2039,10 +2095,64 @@
         fetchFiles();
     }
 
-    function uploadRawItem(item) {
+    async function uploadRawItem(item) {
+        // Attempt direct-to-Supabase 1-hop upload when available; fall back to /api/upload-raw.
+        try {
+            const signRes = await fetch('/api/upload-sign', {
+                method: 'POST',
+                headers: authHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ path: item.targetPath, size: item.file.size, view: state.view }),
+            });
+            if (signRes.status === 413) {
+                const err = await signRes.json();
+                item.status = 'error';
+                item.msg = err.error || 'Quota exceeded';
+                return;
+            }
+            if (signRes.ok) {
+                const signData = await signRes.json();
+                if (signData.direct && signData.url) {
+                    const directOk = await xhrPut(
+                        signData.url,
+                        item.file,
+                        { 'Content-Type': item.file.type || 'application/octet-stream', 'x-upsert': 'true' },
+                        item
+                    );
+                    if (directOk) {
+                        await fetch('/api/upload-complete', {
+                            method: 'POST',
+                            headers: authHeaders({ 'Content-Type': 'application/json' }),
+                            body: JSON.stringify({ path: item.targetPath, view: state.view }),
+                        });
+                        item.status = 'done';
+                        item.percent = 100;
+                        item.msg = 'Done (Direct)';
+                        return;
+                    }
+                    // Reset progress & fall back to server proxy upload if direct CORS fails
+                    item.percent = 0;
+                    item.msg = 'Retrying...';
+                }
+            }
+        } catch {}
+
+        const params = new URLSearchParams({ path: item.targetPath, view: state.view });
+        const ok = await xhrPut(
+            `/api/upload-raw?${params}`,
+            item.file,
+            authHeaders({ 'Content-Type': 'application/octet-stream' }),
+            item
+        );
+        if (ok) {
+            item.status = 'done';
+            item.percent = 100;
+            item.msg = 'Done';
+        }
+    }
+
+    function xhrPut(url, file, headers, item) {
         return new Promise((resolve) => {
             const xhr = new XMLHttpRequest();
-            const params = new URLSearchParams({ path: item.targetPath, view: state.view });
             xhr.upload.onprogress = (e) => {
                 if (e.lengthComputable) {
                     item.percent = Math.round((e.loaded / e.total) * 100);
@@ -2052,9 +2162,7 @@
             };
             xhr.onload = () => {
                 if (xhr.status >= 200 && xhr.status < 300) {
-                    item.status = 'done';
-                    item.percent = 100;
-                    item.msg = 'Done';
+                    resolve(true);
                 } else {
                     item.status = 'error';
                     try {
@@ -2063,18 +2171,17 @@
                     } catch {
                         item.msg = `Error ${xhr.status}`;
                     }
+                    resolve(false);
                 }
-                resolve();
             };
             xhr.onerror = () => {
                 item.status = 'error';
                 item.msg = 'Network error';
-                resolve();
+                resolve(false);
             };
-            xhr.open('PUT', `/api/upload-raw?${params}`);
-            const hdrs = authHeaders({ 'Content-Type': 'application/octet-stream' });
-            Object.entries(hdrs).forEach(([k, v]) => xhr.setRequestHeader(k, v));
-            xhr.send(item.file);
+            xhr.open('PUT', url);
+            Object.entries(headers).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+            xhr.send(file);
         });
     }
 

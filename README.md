@@ -3,23 +3,49 @@
 A zero-dependency file-sharing server in pure Python supporting local offline Wi-Fi/Hotspot sharing, Cloudflare Tunnel, and free 24/7 cloud hosting (Render / Hugging Face Spaces + Supabase Storage).
 
 ## ✨ Features
-- **Folders & Organization:** Create folders, browse breadcrumbs, rename and move files or folders.
-- **In-Browser Previews & Gallery:** Preview PDFs, images, videos (with HTTP Range seeking), audio, and text/code with **Prev / Next** navigation and a **Thumbnail Grid / List** toggle.
-- **Isolated Friend / Guest Spaces + Quotas:** Friends can open their own passcode-protected space (or use an Invite Link) with configurable size limits (`GUEST_QUOTA_MB`, default `100 MB`) so their uploads never mix with yours or fill up your cloud bucket.
-- **Real Cloud Storage Meter:** Live used/total storage progress bar for Supabase Cloud (`CLOUD_QUOTA_MB`, default `1024 MB`) and Guest Spaces.
-- **Built-in QR Codes (100% Offline SVG):** Instant scannable QR codes for Share Links, Friend Invite Links, and local Hotspot URLs.
-- **Clipboard Drop:** Sync links, text snippets, and notes per workspace with 1-click Copy.
-- **Trash & Undo Delete:** Deleted files move to a recoverable Trash bin per workspace with a 1-tap **Undo** toast, Restore, and Empty Trash.
-- **Installable PWA:** Install directly to your phone's home screen (`manifest.webmanifest` + service worker).
-- **Shareable Links & Batch Actions:** Expiring read-only links, multi-select ZIP download, bulk move, and streaming upload queue.
+- **Folders, Global Search & File Management:** Create folders, browse breadcrumbs, search across all nested folders (`🌐 All Folders`), rename and move files or folders.
+- **In-Browser Previews & Media Players:** Rich Markdown viewer, inline Text/Code editor, PDFs, images, videos (with HTTP Range seeking), **Audio Playlist**, **Photo Slideshow**, and **Thumbnail Grid / List** toggle.
+- **Zero-Knowledge Encryption & Media Tools:** Optional browser-side AES-256-GCM encryption (`.tdenc`), photo compression before upload, **Voice Note** recorder, and **Camera Scan-to-PDF**.
+- **Isolated Friend / Guest Spaces + Quotas:** Passcode-protected isolated spaces (`GUEST_QUOTA_MB`) + expiring/password-locked/burn-after-reading **Share Links** with custom short aliases (`/?s=alias`), **QR Codes**, and downloadable **QR Poster PNG** cards.
+- **Live Sync, P2P & Collaboration:** Real-time SSE updates, direct WebRTC **P2P Beam** for unlimited file sizes, stars/pins, download counters, emoji reactions, comments, **Clipboard Drop**, **Trash & Undo**, **Analytics**, and **Full Vault Backup (.zip)**.
+- **Direct-to-Supabase Uploads + Smart Wake UI:** Browser uploads 1-hop straight to Supabase via signed URLs (falling back to server proxy automatically) and auto-retries gracefully during Render cold starts.
 
 ---
 
-## 📱 Running on Termux (Phone)
+## ⏰ Keep Render Free Tier Awake 24/7 (Optional, Free)
+Render's free web service sleeps after 15 minutes of inactivity. To keep it instant:
+1. Sign up free at **[cron-job.org](https://cron-job.org)** or **[uptimerobot.com](https://uptimerobot.com)**.
+2. Create a job / monitor that sends a `GET` request every **10 minutes** to:
+   `https://your-app.onrender.com/health`
+
+---
+
+## 📱 Termux CLI, Sync & Android "Share → Termux"
+
+Install the Android Share hooks (`~/bin/termux-file-editor` and `~/bin/termux-url-opener`):
 ```bash
-bash start.sh
+bash install_termux_share.sh
+python3 drop_cli.py config --url https://your-app.onrender.com --pin YOUR_PIN
 ```
 
+Useful CLI commands:
+```bash
+# Upload a file
+python3 drop_cli.py upload photo.jpg --dest Photos
+
+# Sync your entire local shared/ folder up to the cloud
+python3 drop_cli.py sync-up
+
+# Download a full vault backup ZIP
+python3 drop_cli.py backup --out my-backup.zip
+
+# Push a link or note to Clipboard Drop
+python3 drop_cli.py note "https://example.com"
+```
+
+---
+
+## ⚙️ Environment Variables
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PORT` | `8080` (`7860` on HF Spaces) | HTTP server port |

@@ -256,6 +256,57 @@ class LocalStorage:
                 results.append((sub, sz))
         return results
 
+    def search_items(self, prefix="", query="", include_reserved=False, limit=200):
+        """Recursively search files and folders matching query under prefix."""
+        q = (query or "").strip().lower()
+        target, _ = self._abs_path(prefix)
+        if not q or not os.path.isdir(target):
+            return []
+        matches = []
+        for root, dirs, files in os.walk(target):
+            if not include_reserved and root == self.base_dir:
+                dirs[:] = [d for d in dirs if d not in RESERVED_TOP_DIRS]
+            else:
+                dirs[:] = [d for d in dirs if d != "_trash"]
+            for dname in sorted(dirs):
+                if q in dname.lower():
+                    abs_d = os.path.join(root, dname)
+                    stat = os.stat(abs_d)
+                    rel = os.path.relpath(abs_d, self.base_dir).replace(os.sep, "/")
+                    matches.append({
+                        "name": dname,
+                        "path": rel,
+                        "is_dir": True,
+                        "size": "Folder",
+                        "bytes": 0,
+                        "mtime": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                        "mtime_ts": int(stat.st_mtime),
+                    })
+                    if len(matches) >= limit:
+                        return matches
+            for fname in sorted(files):
+                if fname in (".folder", ".emptyFolderPlaceholder"):
+                    continue
+                if q in fname.lower():
+                    abs_f = os.path.join(root, fname)
+                    stat = os.stat(abs_f)
+                    rel = os.path.relpath(abs_f, self.base_dir).replace(os.sep, "/")
+                    matches.append({
+                        "name": fname,
+                        "path": rel,
+                        "is_dir": False,
+                        "size": format_size(stat.st_size),
+                        "bytes": stat.st_size,
+                        "mtime": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                        "mtime_ts": int(stat.st_mtime),
+                    })
+                    if len(matches) >= limit:
+                        return matches
+        return matches
+
+    def create_signed_upload_url(self, rel_path):
+        return None
+
     def get_usage_bytes(self, prefix=""):
         target, _ = self._abs_path(prefix)
         if os.path.isfile(target):
@@ -562,6 +613,77 @@ class SupabaseStorage:
                 else:
                     stack.append(child_rel)
         return results
+
+    def search_items(self, prefix="", query="", include_reserved=False, limit=200):
+        """Recursively search files and folders matching query under prefix."""
+        q = (query or "").strip().lower()
+        prefix = clean_rel_path(prefix)
+        if not q:
+            return []
+        matches = []
+        stack = [prefix]
+        while stack and len(matches) < limit:
+            cur = stack.pop()
+            for child in self._list_raw(cur):
+                cname = child.get("name", "")
+                if not cname or cname in (".folder", ".emptyFolderPlaceholder"):
+                    continue
+                if cur == "" and not include_reserved and cname in RESERVED_TOP_DIRS:
+                    continue
+                if cname == "_trash" and not include_reserved:
+                    continue
+                child_rel = join_rel(cur, cname)
+                meta = child.get("metadata")
+                is_dir = not isinstance(meta, dict)
+                if not is_dir:
+                    pass
+                else:
+                    stack.append(child_rel)
+                if q in cname.lower():
+                    updated = child.get("updated_at") or child.get("created_at") or ""
+                    mtime = updated[:16].replace("T", " ") if updated else ""
+                    mtime_ts = 0
+                    if updated:
+                        try:
+                            mtime_ts = int(datetime.fromisoformat(updated.replace("Z", "+00:00")).timestamp())
+                        except Exception:
+                            mtime_ts = 0
+                    sz = 0 if is_dir else int(meta.get("size", 0))
+                    matches.append({
+                        "name": cname,
+                        "path": child_rel,
+                        "is_dir": is_dir,
+                        "size": "Folder" if is_dir else format_size(sz),
+                        "bytes": sz,
+                        "mtime": mtime,
+                        "mtime_ts": mtime_ts,
+                    })
+                    if len(matches) >= limit:
+                        break
+        return matches
+
+    def create_signed_upload_url(self, rel_path):
+        """Generate a direct-to-Supabase signed upload URL."""
+        cleaned = clean_rel_path(rel_path, allow_empty=False)
+        encoded = urllib.parse.quote(cleaned, safe="/")
+        endpoint = f"{self.url}/storage/v1/object/upload/sign/{self.bucket}/{encoded}"
+        payload = json.dumps({"upsert": True}).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=payload,
+            headers=self._headers({"Content-Type": "application/json", "x-upsert": "true"}),
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        signed_rel = data.get("url", "")
+        if not signed_rel:
+            return None
+        full_url = signed_rel if signed_rel.startswith("http") else f"{self.url}/storage/v1{signed_rel}"
+        return {"url": full_url, "token": data.get("token", "")}
+
+    def invalidate_cache(self):
+        self._usage_cache.clear()
 
     def get_usage_bytes(self, prefix=""):
         prefix = clean_rel_path(prefix)

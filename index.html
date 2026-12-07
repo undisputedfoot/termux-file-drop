@@ -28,6 +28,15 @@
             </div>
         </header>
 
+        <!-- Cloud Cold-Start Wake Banner -->
+        <div class="card hidden" id="wakeBanner">
+            <div class="card-title">
+                <span>⏳ Waking up cloud server...</span>
+                <button class="btn btn-sm btn-primary" id="retryWakeBtn">Retry Now</button>
+            </div>
+            <p id="wakeStatusText" style="font-size:0.86rem;color:var(--dim)">Free cloud servers sleep after 15 minutes of inactivity and take ~30–50 seconds to wake up. Retrying automatically...</p>
+        </div>
+
         <!-- Auth / Space Selection Gate -->
         <section id="authGate" class="hidden">
             <div class="auth-grid">
@@ -125,6 +134,7 @@
                         <button class="btn btn-sm hidden" id="slideshowBtn">🖼️ Slideshow</button>
                         <button class="btn btn-sm" id="viewModeBtn" title="Switch List / Grid View">⊞ Grid</button>
                         <input type="text" id="searchInput" class="input" placeholder="Search...">
+                        <label class="toggle-label"><input type="checkbox" id="globalSearchChk"> 🌐 All Folders</label>
                         <select id="sortSelect" class="select">
                             <option value="name-asc">Starred + Name (A-Z)</option>
                             <option value="name-desc">Name (Z-A)</option>
@@ -214,7 +224,10 @@
                 <div class="card">
                     <div class="card-title">
                         <span>📊 Storage Breakdown</span>
-                        <button class="btn btn-sm" id="refreshAnalyticsBtn">Refresh</button>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap">
+                            <button class="btn btn-sm btn-primary" id="backupZipBtn">💾 Full Backup (.zip)</button>
+                            <button class="btn btn-sm" id="refreshAnalyticsBtn">Refresh</button>
+                        </div>
                     </div>
                     <div id="breakdownBox">
                         <div class="empty-state">Loading analytics...</div>

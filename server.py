@@ -327,6 +327,36 @@ class FileShareHandler(BaseHTTPRequestHandler):
                     STORAGE.delete_item(burn_path)
                     FEATURES.events.publish("owner", "files_updated", {"action": "burned", "path": burn_path})
 
+    def _stream_zip_pairs(self, file_pairs, zip_filename="termux-drop-files.zip"):
+        if not file_pairs:
+            self.send_json({"error": "No files found"}, 404)
+            return
+
+        fd, tmp_zip = tempfile.mkstemp(prefix="drop_bundle_", suffix=".zip")
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for storage_rel, arc_name in file_pairs:
+                    dl = STORAGE.open_download(storage_rel)
+                    if dl is None:
+                        continue
+                    with dl["stream"] as src, zf.open(arc_name, "w") as dst:
+                        shutil.copyfileobj(src, dst, 65536)
+
+            zip_size = os.stat(tmp_zip).st_size
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", f'attachment; filename="{zip_filename}"')
+            self.send_header("Content-Length", str(zip_size))
+            self.end_headers()
+            with open(tmp_zip, "rb") as f:
+                shutil.copyfileobj(f, self.wfile, 65536)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if os.path.exists(tmp_zip):
+                os.remove(tmp_zip)
+
     def _serve_zip(self, ctx, qs, paths_list, view="files"):
         if not paths_list:
             self.send_json({"error": "No items selected"}, 400)
@@ -348,35 +378,24 @@ class FileShareHandler(BaseHTTPRequestHandler):
         except (ValueError, PermissionError) as err:
             self.send_json({"error": str(err)}, 403)
             return
+        self._stream_zip_pairs(file_pairs, "termux-drop-files.zip")
 
-        if not file_pairs:
-            self.send_json({"error": "No files found in selection"}, 404)
-            return
-
-        fd, tmp_zip = tempfile.mkstemp(prefix="drop_bundle_", suffix=".zip")
-        os.close(fd)
-        try:
-            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for storage_rel, arc_name in file_pairs:
-                    dl = STORAGE.open_download(storage_rel)
-                    if dl is None:
-                        continue
-                    with dl["stream"] as src, zf.open(arc_name, "w") as dst:
-                        shutil.copyfileobj(src, dst, 65536)
-
-            zip_size = os.stat(tmp_zip).st_size
-            self.send_response(200)
-            self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Disposition", 'attachment; filename="termux-drop-files.zip"')
-            self.send_header("Content-Length", str(zip_size))
-            self.end_headers()
-            with open(tmp_zip, "rb") as f:
-                shutil.copyfileobj(f, self.wfile, 65536)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            if os.path.exists(tmp_zip):
-                os.remove(tmp_zip)
+    def _enrich_items(self, ctx, view, raw_items):
+        meta_cache = {}
+        items = []
+        for item in raw_items:
+            item_copy = dict(item)
+            item_copy["path"] = self._strip_scope(ctx, item["path"], view=view)
+            m_scope, m_path = self._meta_scope_for(ctx, view, item["path"])
+            if m_scope not in meta_cache:
+                meta_cache[m_scope] = FEATURES.get_item_meta_map(m_scope)
+            meta = meta_cache[m_scope].get(m_path, {})
+            item_copy["starred"] = bool(meta.get("starred"))
+            item_copy["downloads"] = int(meta.get("downloads", 0))
+            item_copy["reactions"] = meta.get("reactions", {})
+            item_copy["comments"] = meta.get("comments", [])
+            items.append(item_copy)
+        return items
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -511,20 +530,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
                     target_dir = self._resolve_target(ctx, req_dir, view=view, allow_empty=True)
                     include_res = (ctx["role"] in ("guest", "share")) or (view == "guests")
                     raw_items = STORAGE.list_dir(target_dir, include_reserved=include_res)
-                    meta_cache = {}
-                    items = []
-                    for item in raw_items:
-                        item_copy = dict(item)
-                        item_copy["path"] = self._strip_scope(ctx, item["path"], view=view)
-                        m_scope, m_path = self._meta_scope_for(ctx, view, item["path"])
-                        if m_scope not in meta_cache:
-                            meta_cache[m_scope] = FEATURES.get_item_meta_map(m_scope)
-                        meta = meta_cache[m_scope].get(m_path, {})
-                        item_copy["starred"] = bool(meta.get("starred"))
-                        item_copy["downloads"] = int(meta.get("downloads", 0))
-                        item_copy["reactions"] = meta.get("reactions", {})
-                        item_copy["comments"] = meta.get("comments", [])
-                        items.append(item_copy)
+                    items = self._enrich_items(ctx, view, raw_items)
                     clean_dir = clean_rel_path(req_dir)
             except (ValueError, PermissionError) as err:
                 self.send_json({"error": str(err)}, 403)
@@ -549,6 +555,41 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 "storage": self._get_workspace_storage_stats(ctx),
                 "local_urls": local_urls,
             })
+            return
+
+        if path == "/api/search":
+            view = qs.get("view", ["files"])[0]
+            q = qs.get("q", [""])[0].strip()
+            if view == "guests" and ctx["role"] != "owner":
+                self.send_json({"error": "Owner permission required"}, 403)
+                return
+            if not q:
+                self.send_json({"files": [], "query": ""})
+                return
+            try:
+                base_prefix = self._scope_prefix_for(ctx, view)
+                include_res = (ctx["role"] in ("guest", "share")) or (view == "guests")
+                raw_matches = STORAGE.search_items(base_prefix, q, include_reserved=include_res)
+                items = self._enrich_items(ctx, view, raw_matches)
+                self.send_json({"files": items, "query": q})
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/backup":
+            if ctx["role"] == "share":
+                self.send_json({"error": "Not available on share link"}, 403)
+                return
+            try:
+                include_res = ctx["role"] == "guest"
+                stats = STORAGE.walk_file_stats(ctx["scope_prefix"], include_reserved=include_res)
+                pairs = [
+                    (rel_path, self._strip_scope(ctx, rel_path, view="files"))
+                    for rel_path, _ in stats
+                ]
+                self._stream_zip_pairs(pairs, "termux-drop-backup.zip")
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
             return
 
         if path.startswith("/download/"):
@@ -680,6 +721,46 @@ class FileShareHandler(BaseHTTPRequestHandler):
             try:
                 body = self.read_json_body()
                 self._serve_zip(ctx, qs, body.get("paths", []), view=body.get("view", "files"))
+            except Exception as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
+        if path == "/api/upload-sign":
+            if not self._require_writable(ctx):
+                return
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                raw_path = body.get("path", "")
+                size = int(body.get("size", 0) or 0)
+                target = self._resolve_target(ctx, raw_path, view=view, allow_empty=False)
+                if not self._check_guest_quota(ctx, size):
+                    return
+                signed = STORAGE.create_signed_upload_url(target)
+                if not signed:
+                    self.send_json({"direct": False})
+                else:
+                    self.send_json({"direct": True, "url": signed["url"], "token": signed["token"], "path": self._strip_scope(ctx, target, view=view)})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 500)
+            return
+
+        if path == "/api/upload-complete":
+            if not self._require_writable(ctx):
+                return
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                raw_path = body.get("path", "")
+                target = self._resolve_target(ctx, raw_path, view=view, allow_empty=False)
+                if hasattr(STORAGE, "invalidate_cache"):
+                    STORAGE.invalidate_cache()
+                m_scope, m_path = self._meta_scope_for(ctx, view, target)
+                FEATURES.log_activity(m_scope, ctx["space_name"], "uploaded", m_path)
+                FEATURES.events.publish(m_scope, "files_updated", {"action": "upload", "path": m_path})
+                self.send_json({"status": "ok"})
             except Exception as err:
                 self.send_json({"error": str(err)}, 400)
             return
