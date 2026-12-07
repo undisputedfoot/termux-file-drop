@@ -46,10 +46,11 @@ def _verify_secret(pin, stored):
 class AccessManager:
     """Manages Owner auth, Share Links, and isolated Guest Spaces."""
 
-    def __init__(self, storage, access_pin="", allow_guest_spaces=True):
+    def __init__(self, storage, access_pin="", allow_guest_spaces=True, webauthn=None):
         self.storage = storage
         self.access_pin = access_pin.strip()
         self.allow_guest_spaces = allow_guest_spaces
+        self.webauthn = webauthn
         self._lock = threading.Lock()
 
     def _read_json(self, meta_path):
@@ -268,6 +269,7 @@ class AccessManager:
         self.storage.delete_item(f"_drop_meta/notes_guest_{clean_slug}.json")
         self.storage.delete_item(f"_drop_meta/trash_guest_{clean_slug}.json")
         self.storage.delete_item(f"_drop_meta/meta_guest_{clean_slug}.json")
+        self.storage.delete_item(f"_drop_meta/versions_guest_{clean_slug}.json")
         with self._lock:
             guests = self._read_json(GUESTS_META_PATH)
             if clean_slug in guests:
@@ -348,9 +350,13 @@ class AccessManager:
             }
 
         if self.access_pin:
-            req_pin = (headers.get("X-Access-Pin") or query_params.get("pin", [""])[0]).strip()
-            if not hmac.compare_digest(req_pin, self.access_pin):
-                return None
+            owner_sess = (headers.get("X-Owner-Session") or query_params.get("osess", [""])[0]).strip()
+            if owner_sess and self.webauthn and self.webauthn.verify_owner_token(owner_sess):
+                pass
+            else:
+                req_pin = (headers.get("X-Access-Pin") or query_params.get("pin", [""])[0]).strip()
+                if not hmac.compare_digest(req_pin, self.access_pin):
+                    return None
 
         return {
             "role": "owner",

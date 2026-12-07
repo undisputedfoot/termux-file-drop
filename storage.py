@@ -4,8 +4,10 @@ Supports LocalStorage (Termux / local filesystem) and SupabaseStorage (REST API)
 """
 
 import os
+import re
 import json
 import time
+import zlib
 import shutil
 import tempfile
 import mimetypes
@@ -15,7 +17,12 @@ import urllib.request
 import urllib.error
 from datetime import datetime
 
-RESERVED_TOP_DIRS = {"_guests", "_drop_meta", "_trash"}
+RESERVED_TOP_DIRS = {"_guests", "_drop_meta", "_trash", "_versions"}
+RESERVED_INNER_DIRS = {"_trash", "_versions"}
+TEXT_SEARCH_EXTS = {
+    "txt", "md", "csv", "json", "py", "js", "html", "css",
+    "log", "yml", "yaml", "xml", "sh", "sql", "ini", "conf",
+}
 
 EXTRA_MIME_TYPES = {
     ".pdf": "application/pdf",
@@ -169,7 +176,7 @@ class LocalStorage:
         for entry in sorted(os.listdir(target), key=lambda x: x.lower()):
             if entry in (".folder", ".emptyFolderPlaceholder"):
                 continue
-            if hide_trash and entry == "_trash":
+            if hide_trash and entry in RESERVED_INNER_DIRS:
                 continue
             if rel_dir == "" and not include_reserved and entry in RESERVED_TOP_DIRS:
                 continue
@@ -243,7 +250,7 @@ class LocalStorage:
             if not include_reserved and root == self.base_dir:
                 dirs[:] = [d for d in dirs if d not in RESERVED_TOP_DIRS]
             else:
-                dirs[:] = [d for d in dirs if d != "_trash"]
+                dirs[:] = [d for d in dirs if d not in RESERVED_INNER_DIRS]
             for fname in files:
                 if fname in (".folder", ".emptyFolderPlaceholder"):
                     continue
@@ -267,7 +274,7 @@ class LocalStorage:
             if not include_reserved and root == self.base_dir:
                 dirs[:] = [d for d in dirs if d not in RESERVED_TOP_DIRS]
             else:
-                dirs[:] = [d for d in dirs if d != "_trash"]
+                dirs[:] = [d for d in dirs if d not in RESERVED_INNER_DIRS]
             for dname in sorted(dirs):
                 if q in dname.lower():
                     abs_d = os.path.join(root, dname)
@@ -367,6 +374,14 @@ class LocalStorage:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
             raise
+
+    def copy_item(self, src_rel, dst_rel):
+        src_full, _ = self._abs_path(src_rel)
+        dst_full, _ = self._abs_path(dst_rel)
+        if not os.path.isfile(src_full):
+            raise FileNotFoundError("Source file not found")
+        os.makedirs(os.path.dirname(dst_full), exist_ok=True)
+        shutil.copy2(src_full, dst_full)
 
     def move_item(self, src_rel, dst_rel):
         src_full, src_clean = self._abs_path(src_rel)
@@ -604,7 +619,7 @@ class SupabaseStorage:
                     continue
                 if cur == "" and not include_reserved and cname in RESERVED_TOP_DIRS:
                     continue
-                if cname == "_trash" and not include_reserved:
+                if cname in RESERVED_INNER_DIRS and not include_reserved:
                     continue
                 child_rel = join_rel(cur, cname)
                 meta = child.get("metadata")
@@ -630,7 +645,7 @@ class SupabaseStorage:
                     continue
                 if cur == "" and not include_reserved and cname in RESERVED_TOP_DIRS:
                     continue
-                if cname == "_trash" and not include_reserved:
+                if cname in RESERVED_INNER_DIRS and not include_reserved:
                     continue
                 child_rel = join_rel(cur, cname)
                 meta = child.get("metadata")
@@ -800,6 +815,25 @@ class SupabaseStorage:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
+    def copy_item(self, src_rel, dst_rel):
+        src_clean = clean_rel_path(src_rel, allow_empty=False)
+        dst_clean = clean_rel_path(dst_rel, allow_empty=False)
+        endpoint = f"{self.url}/storage/v1/object/copy"
+        payload = json.dumps({
+            "bucketId": self.bucket,
+            "sourceKey": src_clean,
+            "destinationKey": dst_clean,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=payload,
+            headers=self._headers({"Content-Type": "application/json"}),
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30):
+            pass
+        self._usage_cache.clear()
+
     def _move_single_key(self, src_key, dst_key):
         endpoint = f"{self.url}/storage/v1/object/move"
         payload = json.dumps({
@@ -882,3 +916,61 @@ class SupabaseStorage:
             if err.code in (400, 404):
                 return None
             raise
+
+
+def extract_pdf_text(raw_bytes):
+    """Best-effort pure-Python text extraction from PDF streams (uncompressed + FlateDecode)."""
+    chunks = []
+    for m in re.finditer(rb"stream[\r\n]+(.*?)[\r\n]*endstream", raw_bytes, re.DOTALL):
+        stream_data = m.group(1)
+        try:
+            text_bytes = zlib.decompress(stream_data)
+        except Exception:
+            text_bytes = stream_data
+        # Extract literal strings inside (...) Tj / TJ operators
+        for s in re.findall(rb"\(([^()]{1,300})\)\s*Tj", text_bytes):
+            chunks.append(s.decode("latin-1", errors="ignore"))
+        for arr in re.findall(rb"\[(.*?)\]\s*TJ", text_bytes, re.DOTALL):
+            for s in re.findall(rb"\(([^()]{1,200})\)", arr):
+                chunks.append(s.decode("latin-1", errors="ignore"))
+    if not chunks:
+        # Fallback: printable strings inside uncompressed PDFs
+        return raw_bytes.decode("latin-1", errors="ignore")
+    return " ".join(chunks)
+
+
+def search_content(storage, prefix, query, include_reserved=False, limit=40):
+    """Search inside text, code, markdown, and PDF files under prefix."""
+    q = (query or "").strip().lower()
+    if len(q) < 2:
+        return []
+    matches = []
+    for rel_path, sz in storage.walk_file_stats(prefix, include_reserved=include_reserved):
+        if sz > 1048576:  # skip >1 MB files during content scan
+            continue
+        ext = os.path.splitext(rel_path)[1].lower().lstrip(".")
+        if ext not in TEXT_SEARCH_EXTS and ext != "pdf":
+            continue
+        raw = storage.read_bytes(rel_path)
+        if not raw:
+            continue
+        text = extract_pdf_text(raw) if ext == "pdf" else raw.decode("utf-8", errors="ignore")
+        idx = text.lower().find(q)
+        if idx == -1:
+            continue
+        start = max(0, idx - 45)
+        end = min(len(text), idx + len(q) + 75)
+        snippet = " ".join(text[start:end].split())
+        matches.append({
+            "name": os.path.basename(rel_path),
+            "path": rel_path,
+            "is_dir": False,
+            "size": format_size(sz),
+            "bytes": sz,
+            "mtime": "",
+            "mtime_ts": 0,
+            "snippet": snippet,
+        })
+        if len(matches) >= limit:
+            break
+    return matches

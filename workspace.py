@@ -14,6 +14,7 @@ import time
 import queue
 import secrets
 import threading
+import urllib.request
 
 from storage import join_rel, format_size
 
@@ -385,3 +386,154 @@ class WorkspaceFeatures:
                 "percent": pct,
             })
         return {"total_bytes": total_bytes, "total_size": format_size(total_bytes), "total_files": len(files), "categories": rows}
+
+    # --- File Time Machine (Version History) ---
+
+    def _versions_meta_path(self, scope_key):
+        return f"_drop_meta/versions_{scope_key}.json"
+
+    def snapshot_existing(self, scope_key, scope_prefix, full_path, rel_display_path):
+        """Snapshot an existing file before overwriting it."""
+        if not self.storage.exists(full_path) or self.storage.is_dir(full_path):
+            return None
+        dl = self.storage.open_download(full_path)
+        size_bytes = 0
+        if dl:
+            size_bytes = int(dl.get("total_size") or 0)
+            dl["stream"].close()
+
+        ver_id = f"{int(time.time())}_{secrets.token_hex(4)}"
+        base_name = os.path.basename(full_path)
+        ver_path = join_rel(scope_prefix, "_versions", f"{ver_id}__{base_name}")
+        self.storage.copy_item(full_path, ver_path)
+
+        rec = {
+            "id": ver_id,
+            "version_path": ver_path,
+            "size": format_size(size_bytes),
+            "bytes": size_bytes,
+            "created_at": int(time.time()),
+        }
+        meta_path = self._versions_meta_path(scope_key)
+        pruned = []
+        with self._lock:
+            doc = self._read_json(meta_path, dict)
+            arr = doc.get(rel_display_path, [])
+            arr.insert(0, rec)
+            if len(arr) > 10:
+                pruned = arr[10:]
+                arr = arr[:10]
+            doc[rel_display_path] = arr
+            self._write_json(meta_path, doc)
+
+        for old in pruned:
+            try:
+                self.storage.delete_item(old["version_path"])
+            except Exception:
+                pass
+        return rec
+
+    def list_versions(self, scope_key, rel_display_path):
+        with self._lock:
+            doc = self._read_json(self._versions_meta_path(scope_key), dict)
+            return doc.get(rel_display_path, [])
+
+    def get_version(self, scope_key, rel_display_path, version_id):
+        for v in self.list_versions(scope_key, rel_display_path):
+            if v.get("id") == version_id:
+                return v
+        return None
+
+    def restore_version(self, scope_key, scope_prefix, full_path, rel_display_path, version_id):
+        ver = self.get_version(scope_key, rel_display_path, version_id)
+        if not ver or not self.storage.exists(ver["version_path"]):
+            return None
+        if self.storage.exists(full_path):
+            self.snapshot_existing(scope_key, scope_prefix, full_path, rel_display_path)
+        self.storage.copy_item(ver["version_path"], full_path)
+        self.events.publish(scope_key, "files_updated", {"action": "restore_version", "path": rel_display_path})
+        return ver
+
+
+class WebhookManager:
+    """Async Discord / Telegram / Custom webhook alerts for Owner."""
+
+    META_PATH = "_drop_meta/webhooks.json"
+
+    def __init__(self, storage):
+        self.storage = storage
+        self._lock = threading.Lock()
+
+    def get_config(self):
+        with self._lock:
+            raw = self.storage.read_bytes(self.META_PATH)
+        defaults = {
+            "discord_url": "",
+            "telegram_token": "",
+            "telegram_chat_id": "",
+            "custom_url": "",
+            "on_upload": True,
+            "on_download": True,
+            "on_guest": True,
+        }
+        if not raw:
+            return defaults
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, dict):
+                defaults.update(data)
+        except Exception:
+            pass
+        return defaults
+
+    def save_config(self, cfg):
+        clean = {
+            "discord_url": (cfg.get("discord_url") or "").strip(),
+            "telegram_token": (cfg.get("telegram_token") or "").strip(),
+            "telegram_chat_id": (cfg.get("telegram_chat_id") or "").strip(),
+            "custom_url": (cfg.get("custom_url") or "").strip(),
+            "on_upload": bool(cfg.get("on_upload", True)),
+            "on_download": bool(cfg.get("on_download", True)),
+            "on_guest": bool(cfg.get("on_guest", True)),
+        }
+        with self._lock:
+            self.storage.save_bytes(self.META_PATH, json.dumps(clean, indent=2).encode("utf-8"))
+        return clean
+
+    def _post_json(self, url, payload):
+        if not url.startswith(("https://", "http://")):
+            return
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "TermuxDrop/1.0"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8):
+                pass
+        except Exception:
+            pass
+
+    def notify(self, kind, message, force=False):
+        cfg = self.get_config()
+        if not force:
+            if kind == "upload" and not cfg["on_upload"]:
+                return
+            if kind == "download" and not cfg["on_download"]:
+                return
+            if kind == "guest" and not cfg["on_guest"]:
+                return
+        if not (cfg["discord_url"] or (cfg["telegram_token"] and cfg["telegram_chat_id"]) or cfg["custom_url"]):
+            return
+
+        def _send():
+            if cfg["discord_url"]:
+                self._post_json(cfg["discord_url"], {"content": message})
+            if cfg["telegram_token"] and cfg["telegram_chat_id"]:
+                tg_url = f"https://api.telegram.org/bot{cfg['telegram_token']}/sendMessage"
+                self._post_json(tg_url, {"chat_id": cfg["telegram_chat_id"], "text": message})
+            if cfg["custom_url"]:
+                self._post_json(cfg["custom_url"], {"event": kind, "message": message, "ts": int(time.time())})
+
+        threading.Thread(target=_send, daemon=True).start()

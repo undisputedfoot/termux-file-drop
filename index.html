@@ -23,6 +23,7 @@
                     <span class="pill-bar hidden" id="storageBarWrap"><span class="pill-bar-fill" id="storageBarFill"></span></span>
                 </span>
                 <button class="btn btn-sm hidden" id="installAppBtn">📲 Install App</button>
+                <button class="btn btn-sm" id="scanQrBtn" title="Scan QR Link">📷 Scan QR</button>
                 <button class="btn btn-sm" id="themeBtn" title="Toggle Dark/Light Theme">☀️ Light</button>
                 <button class="btn btn-sm hidden" id="switchSpaceBtn">Switch Space</button>
             </div>
@@ -55,6 +56,7 @@
                     <div class="stack">
                         <input type="password" id="ownerPinInput" class="input" placeholder="Enter Owner PIN...">
                         <button class="btn btn-primary" id="ownerUnlockBtn">Unlock My Files</button>
+                        <button class="btn hidden" id="passkeyLoginBtn">👆 Unlock with Fingerprint / FaceID</button>
                     </div>
                 </div>
 
@@ -81,6 +83,7 @@
                 <button class="tab-btn" data-tab="trash">🗑️ Trash</button>
                 <button class="tab-btn owner-only" data-tab="guests">👥 Guest Spaces</button>
                 <button class="tab-btn owner-only" data-tab="shares">🔗 Share Links</button>
+                <button class="tab-btn owner-only" data-tab="settings">⚙️ Settings</button>
             </div>
 
             <!-- Offline / Hotspot Local URLs -->
@@ -108,6 +111,7 @@
                         <button class="btn btn-sm" id="voiceNoteBtn">🎙️ Voice Note</button>
                         <button class="btn btn-sm" id="scanPdfBtn">📷 Scan to PDF</button>
                         <button class="btn btn-sm" id="newTextFileBtn">📝 New Text / MD</button>
+                        <button class="btn btn-sm" id="coDrawBtn">🎨 Co-Draw</button>
                     </div>
                     <div class="quick-group">
                         <label class="toggle-label"><input type="checkbox" id="compressImgChk"> 🗜️ Compress Photos</label>
@@ -133,8 +137,9 @@
                         <button class="btn btn-sm hidden" id="playlistBtn">🎵 Play Audio</button>
                         <button class="btn btn-sm hidden" id="slideshowBtn">🖼️ Slideshow</button>
                         <button class="btn btn-sm" id="viewModeBtn" title="Switch List / Grid View">⊞ Grid</button>
-                        <input type="text" id="searchInput" class="input" placeholder="Search...">
+                        <input type="text" id="searchInput" class="input" placeholder="Search... (press /)">
                         <label class="toggle-label"><input type="checkbox" id="globalSearchChk"> 🌐 All Folders</label>
+                        <label class="toggle-label"><input type="checkbox" id="contentSearchChk"> 🔎 Inside Files</label>
                         <select id="sortSelect" class="select">
                             <option value="name-asc">Starred + Name (A-Z)</option>
                             <option value="name-desc">Name (Z-A)</option>
@@ -266,6 +271,43 @@
                     </div>
                 </div>
             </section>
+
+            <!-- Owner Settings: Passkeys & Webhooks -->
+            <section id="settingsSection" class="hidden">
+                <div class="auth-grid">
+                    <div class="card">
+                        <div class="card-title">
+                            <span>👆 Biometric Passkeys (Fingerprint / FaceID)</span>
+                            <button class="btn btn-sm btn-primary" id="addPasskeyBtn">+ Register Device</button>
+                        </div>
+                        <p style="font-size:0.83rem;color:var(--dim);margin-bottom:10px">
+                            Register your phone fingerprint, FaceID, or Windows Hello to unlock your Owner Vault without typing your PIN.
+                        </p>
+                        <div id="passkeysList">
+                            <div class="empty-state">No passkeys registered yet.</div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-title">
+                            <span>🔔 Instant Webhook Alerts (Free)</span>
+                            <button class="btn btn-sm" id="testWebhookBtn">Send Test</button>
+                        </div>
+                        <div class="stack">
+                            <input type="url" id="whDiscordInput" class="input" placeholder="Discord Webhook URL (optional)">
+                            <input type="text" id="whTgTokenInput" class="input" placeholder="Telegram Bot Token (optional)">
+                            <input type="text" id="whTgChatInput" class="input" placeholder="Telegram Chat ID (optional)">
+                            <input type="url" id="whCustomInput" class="input" placeholder="Custom JSON Webhook URL (optional)">
+                            <div class="quick-group">
+                                <label class="toggle-label"><input type="checkbox" id="whOnUploadChk" checked> On Upload</label>
+                                <label class="toggle-label"><input type="checkbox" id="whOnDownloadChk" checked> On Share Download</label>
+                                <label class="toggle-label"><input type="checkbox" id="whOnGuestChk" checked> On New Guest</label>
+                            </div>
+                            <button class="btn btn-primary" id="saveWebhookBtn">Save Webhook Settings</button>
+                        </div>
+                    </div>
+                </div>
+            </section>
         </main>
     </div>
 
@@ -274,7 +316,11 @@
         <div class="modal">
             <div class="modal-header">
                 <h3 id="previewTitle">Preview</h3>
-                <div style="display:flex;gap:6px">
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                    <button class="btn btn-sm hidden" id="watchPartyBtn">🎉 Watch Party</button>
+                    <button class="btn btn-sm hidden" id="annotateBtn">🎨 Annotate</button>
+                    <button class="btn btn-sm hidden" id="versionsBtn">🕰️ Versions</button>
+                    <button class="btn btn-sm hidden" id="askAiBtn">✨ Ask AI</button>
                     <button class="btn btn-sm hidden" id="editFileBtn">✏️ Edit</button>
                     <button class="btn btn-sm" id="closePreviewBtn">✕ Close</button>
                 </div>
@@ -308,6 +354,7 @@
     <script src="/qr.js"></script>
     <script src="/crypto.js"></script>
     <script src="/p2p.js"></script>
+    <script src="/extras.js"></script>
     <script src="/app.js"></script>
 </body>
 </html>

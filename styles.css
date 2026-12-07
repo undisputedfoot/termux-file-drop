@@ -832,6 +832,40 @@ body {
     border: 1px dashed var(--primary);
 }
 
+.snippet-line {
+    font-size: 0.76rem;
+    color: var(--dim);
+    background: var(--bg-soft);
+    border-left: 2px solid var(--primary);
+    padding: 3px 8px;
+    margin-top: 4px;
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.draw-canvas {
+    width: 100%;
+    max-width: 100%;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: #ffffff;
+    touch-action: none;
+    cursor: crosshair;
+    display: block;
+}
+
+.ai-answer {
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    margin-top: 10px;
+    max-height: 45vh;
+    overflow: auto;
+}
+
 @media (max-width: 640px) {
     .file-item {
         flex-wrap: wrap;

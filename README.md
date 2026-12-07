@@ -3,6 +3,11 @@
 A zero-dependency file-sharing server in pure Python supporting local offline Wi-Fi/Hotspot sharing, Cloudflare Tunnel, and free 24/7 cloud hosting (Render / Hugging Face Spaces + Supabase Storage).
 
 ## ✨ Features
+- **Biometric Passkeys (Fingerprint / FaceID):** Zero-dependency WebAuthn (ES256 P-256) login in **⚙️ Settings** so you can unlock your Owner Vault with 1 tap without typing your PIN.
+- **File Time Machine (Version History):** Automatic snapshots whenever files are overwritten, with 1-click **Restore** or download of older versions (`🕰️ Versions`).
+- **Full-Text Search + Free Gemini AI Q&A:** Search *inside* text, Markdown, code, and PDFs (`🔎 Inside Files`), plus optional browser-side Gemini API Q&A (`✨ Ask AI`) using your own free key.
+- **Live Watch Party & Co-Draw Room:** Synced audio/video playback (`🎉 Watch Party`) and real-time collaborative drawing/image annotation (`🎨 Co-Draw` / `🎨 Annotate`) with snapshot PNG export.
+- **Instant Webhook Alerts:** Free Discord, Telegram, and custom JSON notifications (`🔔`) on uploads, share downloads, and new Guest Spaces.
 - **Folders, Global Search & File Management:** Create folders, browse breadcrumbs, search across all nested folders (`🌐 All Folders`), rename and move files or folders.
 - **In-Browser Previews & Media Players:** Rich Markdown viewer, inline Text/Code editor, PDFs, images, videos (with HTTP Range seeking), **Audio Playlist**, **Photo Slideshow**, and **Thumbnail Grid / List** toggle.
 - **Zero-Knowledge Encryption & Media Tools:** Optional browser-side AES-256-GCM encryption (`.tdenc`), photo compression before upload, **Voice Note** recorder, and **Camera Scan-to-PDF**.

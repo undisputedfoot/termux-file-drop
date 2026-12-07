@@ -4,6 +4,7 @@
 
     const state = {
         accessPin: localStorage.getItem('drop_owner_pin') || '',
+        ownerSessionToken: localStorage.getItem('drop_owner_session') || '',
         guestSpace: localStorage.getItem('drop_guest_space') || '',
         guestPin: localStorage.getItem('drop_guest_pin') || '',
         shareToken: urlShareToken,
@@ -11,7 +12,7 @@
         role: 'owner',
         readOnly: false,
         spaceName: 'My Files',
-        view: 'files', // 'files' | 'notes' | 'p2p' | 'analytics' | 'trash' | 'guests' | 'shares'
+        view: 'files', // 'files' | 'notes' | 'p2p' | 'analytics' | 'trash' | 'guests' | 'shares' | 'settings'
         viewMode: localStorage.getItem('drop_view_mode') || 'list',
         currentDir: '',
         items: [],
@@ -24,6 +25,10 @@
         previewIndex: -1,
         encryptPassphrase: '',
         sse: null,
+        watchParty: false,
+        activeMediaPath: '',
+        activeMediaEl: null,
+        suppressPartyEcho: false,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -111,6 +116,8 @@
         } else if (state.guestSpace && state.guestPin) {
             h['X-Guest-Space'] = state.guestSpace;
             h['X-Guest-Pin'] = state.guestPin;
+        } else if (state.ownerSessionToken) {
+            h['X-Owner-Session'] = state.ownerSessionToken;
         } else if (state.accessPin) {
             h['X-Access-Pin'] = state.accessPin;
         }
@@ -126,6 +133,8 @@
         } else if (state.guestSpace && state.guestPin) {
             p.set('guest_space', state.guestSpace);
             p.set('guest_pin', state.guestPin);
+        } else if (state.ownerSessionToken) {
+            p.set('osess', state.ownerSessionToken);
         } else if (state.accessPin) {
             p.set('pin', state.accessPin);
         }
@@ -291,6 +300,26 @@
         es.addEventListener('activity_updated', () => {
             if (state.view === 'analytics') loadAnalytics();
         });
+        es.addEventListener('draw_stroke', (e) => {
+            try {
+                const ev = JSON.parse(e.data);
+                if (window.DropRooms) window.DropRooms.onDrawEvent(ev.data || {});
+            } catch {}
+        });
+        es.addEventListener('party_sync', (e) => {
+            try {
+                const ev = JSON.parse(e.data).data || {};
+                if (!state.watchParty || !state.activeMediaEl || ev.sender === window.DropRooms?.clientId) return;
+                if (ev.path !== state.activeMediaPath) return;
+                state.suppressPartyEcho = true;
+                if (Math.abs(state.activeMediaEl.currentTime - ev.time) > 1.2) {
+                    state.activeMediaEl.currentTime = ev.time;
+                }
+                if (ev.action === 'play') state.activeMediaEl.play().catch(() => {});
+                else if (ev.action === 'pause') state.activeMediaEl.pause();
+                setTimeout(() => { state.suppressPartyEcho = false; }, 250);
+            } catch {}
+        });
         es.onerror = () => {
             $('liveSyncBadge').classList.add('hidden');
         };
@@ -370,6 +399,7 @@
         const pwLocked = Boolean(sess.share_password_required);
         $('sharePasswordPanel').classList.toggle('hidden', !pwLocked);
         $('ownerLoginPanel').classList.toggle('hidden', pwLocked || !sess.pin_required);
+        $('passkeyLoginBtn').classList.toggle('hidden', pwLocked || !sess.has_passkeys || !window.DropPasskeys?.supported());
         $('guestLoginPanel').classList.toggle('hidden', pwLocked || !sess.allow_guest_spaces);
         $('workspaceBadge').textContent = 'Locked';
         $('switchSpaceBtn').classList.add('hidden');
@@ -408,6 +438,39 @@
         if (e.key === 'Enter') $('ownerUnlockBtn').click();
     });
 
+    $('passkeyLoginBtn').onclick = async () => {
+        try {
+            const tok = await window.DropPasskeys.login();
+            state.ownerSessionToken = tok;
+            state.accessPin = '';
+            state.guestSpace = '';
+            state.guestPin = '';
+            localStorage.setItem('drop_owner_session', tok);
+            localStorage.removeItem('drop_owner_pin');
+            localStorage.removeItem('drop_guest_space');
+            localStorage.removeItem('drop_guest_pin');
+            showToast('Unlocked with Passkey!');
+            initSession();
+        } catch (err) {
+            showToast(err.message || 'Passkey unlock failed');
+        }
+    };
+
+    $('scanQrBtn').onclick = () => window.DropScanner?.open(openDialog, showToast);
+    $('coDrawBtn').onclick = () => {
+        window.DropRooms?.openCoDraw({
+            room: `whiteboard:${state.currentDir || 'root'}`,
+            title: '🎨 Live Co-Draw Whiteboard',
+            bgImageUrl: null,
+            currentDir: state.currentDir,
+            view: state.view,
+            authHeaders,
+            openDialog,
+            showToast,
+            onSaved: fetchFiles,
+        });
+    };
+
     $('guestEnterBtn').onclick = async () => {
         const space = $('guestSpaceInput').value.trim();
         const pin = $('guestPinInput').value.trim();
@@ -438,8 +501,10 @@
         state.guestSpace = '';
         state.guestPin = '';
         state.accessPin = '';
+        state.ownerSessionToken = '';
         state.currentDir = '';
         localStorage.removeItem('drop_owner_pin');
+        localStorage.removeItem('drop_owner_session');
         localStorage.removeItem('drop_guest_space');
         localStorage.removeItem('drop_guest_pin');
         fetch('/api/session').then((r) => r.json()).then((sess) => {
@@ -458,6 +523,7 @@
         $('analyticsSection').classList.toggle('hidden', state.view !== 'analytics');
         $('trashSection').classList.toggle('hidden', state.view !== 'trash');
         $('sharesSection').classList.toggle('hidden', state.view !== 'shares');
+        $('settingsSection').classList.toggle('hidden', state.view !== 'settings');
     }
 
     document.querySelectorAll('.tab-btn').forEach((btn) => {
@@ -475,6 +541,7 @@
         if (state.view === 'notes') return loadNotes();
         if (state.view === 'trash') return loadTrash();
         if (state.view === 'analytics') return loadAnalytics();
+        if (state.view === 'settings') return loadSettings();
         if (state.view === 'p2p') return;
         return fetchFiles();
     }
@@ -519,9 +586,10 @@
 
     async function fetchFiles() {
         try {
-            const isGlobal = $('globalSearchChk')?.checked && state.search.trim().length > 0;
+            const isContent = Boolean($('contentSearchChk')?.checked);
+            const isGlobal = ($('globalSearchChk')?.checked || isContent) && state.search.trim().length > 0;
             const params = isGlobal
-                ? new URLSearchParams({ q: state.search.trim(), view: state.view })
+                ? new URLSearchParams({ q: state.search.trim(), view: state.view, content: isContent ? '1' : '0' })
                 : new URLSearchParams({ dir: state.currentDir, view: state.view });
             const endpoint = isGlobal ? '/api/search' : '/api/files';
             const res = await fetch(`${endpoint}?${params}`, { headers: authHeaders() });
@@ -714,7 +782,7 @@
 
         const nameBtn = document.createElement('button');
         nameBtn.className = 'file-name';
-        const isGlobal = $('globalSearchChk')?.checked && state.search.trim().length > 0;
+        const isGlobal = ($('globalSearchChk')?.checked || $('contentSearchChk')?.checked) && state.search.trim().length > 0;
         nameBtn.textContent = isGlobal ? item.path : item.name;
         nameBtn.title = item.path;
         nameBtn.onclick = () => openItem(item);
@@ -725,6 +793,12 @@
 
         details.appendChild(nameBtn);
         details.appendChild(meta);
+        if (item.snippet) {
+            const sn = document.createElement('div');
+            sn.className = 'snippet-line';
+            sn.textContent = item.snippet;
+            details.appendChild(sn);
+        }
         const badges = buildMetaBadges(item);
         if (badges.childElementCount > 0) details.appendChild(badges);
 
@@ -845,14 +919,16 @@
 
     $('searchInput').addEventListener('input', (e) => {
         state.search = e.target.value;
-        if ($('globalSearchChk').checked) {
+        if ($('globalSearchChk').checked || $('contentSearchChk').checked) {
             clearTimeout(searchTimer);
             searchTimer = setTimeout(fetchFiles, 260);
         } else {
             renderItems();
         }
     });
-    $('globalSearchChk').addEventListener('change', () => {
+    $('globalSearchChk').addEventListener('change', () => fetchFiles());
+    $('contentSearchChk').addEventListener('change', () => {
+        if ($('contentSearchChk').checked) $('globalSearchChk').checked = true;
         fetchFiles();
     });
     $('sortSelect').addEventListener('change', (e) => {
@@ -926,9 +1002,63 @@
         $('previewDownloadBtn').href = dlUrl;
         $('previewDownloadBtn').setAttribute('download', item.name);
         $('editFileBtn').classList.add('hidden');
+        $('watchPartyBtn').classList.add('hidden');
+        $('annotateBtn').classList.add('hidden');
+        $('versionsBtn').classList.add('hidden');
+        $('askAiBtn').classList.add('hidden');
+        state.activeMediaEl = null;
+        state.activeMediaPath = item.path;
+
+        if (!state.readOnly && !item.is_dir) {
+            $('versionsBtn').classList.remove('hidden');
+            $('versionsBtn').onclick = () => window.DropTimeMachine?.open({
+                item,
+                view: state.view,
+                authHeaders,
+                authQueryParams,
+                openDialog,
+                showToast,
+                onRestored: () => { fetchFiles(); openPreview(item); },
+            });
+        }
+
+        const isImg = isImageFile(item);
+        const isTxt = isEditableText(item.name);
+        if (isImg || isTxt) {
+            $('askAiBtn').classList.remove('hidden');
+            $('askAiBtn').onclick = () => window.DropAI?.open({
+                item,
+                previewUrl,
+                isImage: isImg,
+                isText: isTxt,
+                openDialog,
+                showToast,
+            });
+        }
 
         const body = $('previewBody');
         body.innerHTML = '';
+
+        const attachWatchParty = (mediaEl) => {
+            state.activeMediaEl = mediaEl;
+            $('watchPartyBtn').classList.remove('hidden');
+            const syncBtnLabel = () => {
+                $('watchPartyBtn').textContent = state.watchParty ? '🎉 Party: ON' : '🎉 Watch Party';
+            };
+            syncBtnLabel();
+            $('watchPartyBtn').onclick = () => {
+                state.watchParty = !state.watchParty;
+                syncBtnLabel();
+                showToast(state.watchParty ? 'Watch Party sync enabled! Play/pause/seek syncs with others.' : 'Watch Party disabled');
+            };
+            ['play', 'pause', 'seeked'].forEach((evName) => {
+                mediaEl.addEventListener(evName, () => {
+                    if (!state.watchParty || state.suppressPartyEcho) return;
+                    const act = evName === 'seeked' ? (mediaEl.paused ? 'pause' : 'play') : evName;
+                    window.DropRooms?.sendPartySync(item.path, act, mediaEl.currentTime, authHeaders);
+                });
+            });
+        };
 
         if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg'].includes(ext)) {
             const img = document.createElement('img');
@@ -936,6 +1066,20 @@
             img.src = previewUrl;
             img.alt = item.name;
             body.appendChild(img);
+            if (!state.readOnly) {
+                $('annotateBtn').classList.remove('hidden');
+                $('annotateBtn').onclick = () => window.DropRooms?.openCoDraw({
+                    room: `img:${item.path}`,
+                    title: `🎨 Annotate ${item.name}`,
+                    bgImageUrl: previewUrl,
+                    currentDir: state.currentDir,
+                    view: state.view,
+                    authHeaders,
+                    openDialog,
+                    showToast,
+                    onSaved: fetchFiles,
+                });
+            }
         } else if (['mp4', 'webm', 'mov', 'm4v', 'mkv'].includes(ext)) {
             const vid = document.createElement('video');
             vid.className = 'preview-media';
@@ -943,6 +1087,7 @@
             vid.autoplay = true;
             vid.src = previewUrl;
             body.appendChild(vid);
+            attachWatchParty(vid);
         } else if (['mp3', 'wav', 'ogg', 'm4a', 'flac'].includes(ext)) {
             const aud = document.createElement('audio');
             aud.controls = true;
@@ -950,6 +1095,7 @@
             aud.style.width = '100%';
             aud.src = previewUrl;
             body.appendChild(aud);
+            attachWatchParty(aud);
         } else if (ext === 'pdf') {
             const frame = document.createElement('iframe');
             frame.className = 'preview-frame';
@@ -1133,6 +1279,7 @@
         }
     };
     function closePreview() {
+        state.activeMediaEl = null;
         $('previewBody').innerHTML = '';
         $('previewExtra').innerHTML = '';
         $('previewModal').classList.add('hidden');
@@ -1142,11 +1289,18 @@
         if (e.target === $('previewModal')) closePreview();
     });
     document.addEventListener('keydown', (e) => {
-        if ($('previewModal').classList.contains('hidden')) return;
-        if (e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
-        if (e.key === 'ArrowLeft') $('prevPreviewBtn').click();
-        if (e.key === 'ArrowRight') $('nextPreviewBtn').click();
-        if (e.key === 'Escape') closePreview();
+        if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+        if (!$('previewModal').classList.contains('hidden')) {
+            if (e.key === 'ArrowLeft') $('prevPreviewBtn').click();
+            if (e.key === 'ArrowRight') $('nextPreviewBtn').click();
+            if (e.key === 'Escape') closePreview();
+            return;
+        }
+        if ($('dialogModal').classList.contains('hidden') && !$('appMain').classList.contains('hidden')) {
+            if (e.key === '/') { e.preventDefault(); $('searchInput').focus(); }
+            else if (e.key === 'n' && !state.readOnly) $('newFolderBtn').click();
+            else if (e.key === 'u' && !state.readOnly) $('fileInput').click();
+        }
     });
 
     // --- Audio Playlist & Photo Slideshow ---
@@ -1935,6 +2089,111 @@
             container.appendChild(row);
         });
     }
+
+    // --- Owner Settings: Passkeys & Webhooks ---
+    async function loadSettings() {
+        const [pkRes, whRes] = await Promise.all([
+            fetch('/api/webauthn/passkeys', { headers: authHeaders() }),
+            fetch('/api/webhooks', { headers: authHeaders() }),
+        ]);
+        if (pkRes.ok) {
+            const pkData = await pkRes.json();
+            const keys = pkData.passkeys || [];
+            const box = $('passkeysList');
+            if (!keys.length) {
+                box.innerHTML = '<div class="empty-state">No passkeys registered yet.</div>';
+            } else {
+                box.innerHTML = '';
+                keys.forEach((k) => {
+                    const r = document.createElement('div');
+                    r.className = 'file-item';
+                    r.innerHTML = `
+                        <span class="file-icon">👆</span>
+                        <div class="file-details">
+                            <div class="file-name">${escapeHtml(k.label)}</div>
+                            <div class="file-meta">Added ${new Date(k.created_at * 1000).toLocaleDateString()}</div>
+                        </div>
+                    `;
+                    const del = document.createElement('button');
+                    del.className = 'btn btn-sm btn-danger';
+                    del.textContent = 'Remove';
+                    del.onclick = async () => {
+                        await fetch(`/api/webauthn/passkeys/${encodeURIComponent(k.id)}`, { method: 'DELETE', headers: authHeaders() });
+                        showToast('Passkey removed');
+                        loadSettings();
+                    };
+                    r.appendChild(del);
+                    box.appendChild(r);
+                });
+            }
+        }
+        if (whRes.ok) {
+            const cfg = (await whRes.json()).config || {};
+            $('whDiscordInput').value = cfg.discord_url || '';
+            $('whTgTokenInput').value = cfg.telegram_token || '';
+            $('whTgChatInput').value = cfg.telegram_chat_id || '';
+            $('whCustomInput').value = cfg.custom_url || '';
+            $('whOnUploadChk').checked = cfg.on_upload !== false;
+            $('whOnDownloadChk').checked = cfg.on_download !== false;
+            $('whOnGuestChk').checked = cfg.on_guest !== false;
+        }
+    }
+
+    $('addPasskeyBtn').onclick = () => {
+        if (!window.DropPasskeys?.supported()) {
+            return showToast('WebAuthn passkeys require HTTPS or localhost');
+        }
+        openDialog(
+            '👆 Register Device Passkey',
+            `<input type="text" id="pkLabelInput" class="input" style="width:100%" value="My Device" placeholder="Device label (e.g. Pixel Fingerprint)">`,
+            [
+                { label: 'Cancel', onClick: (close) => close() },
+                {
+                    label: 'Register Fingerprint / FaceID',
+                    className: 'btn btn-primary',
+                    onClick: async (close) => {
+                        try {
+                            const label = $('pkLabelInput').value.trim() || 'My Device';
+                            await window.DropPasskeys.register(label, authHeaders);
+                            close();
+                            showToast('Passkey registered!');
+                            loadSettings();
+                        } catch (err) {
+                            showToast(err.message || 'Passkey registration failed');
+                        }
+                    },
+                },
+            ]
+        );
+    };
+
+    $('saveWebhookBtn').onclick = async () => {
+        const res = await fetch('/api/webhooks', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+                discord_url: $('whDiscordInput').value.trim(),
+                telegram_token: $('whTgTokenInput').value.trim(),
+                telegram_chat_id: $('whTgChatInput').value.trim(),
+                custom_url: $('whCustomInput').value.trim(),
+                on_upload: $('whOnUploadChk').checked,
+                on_download: $('whOnDownloadChk').checked,
+                on_guest: $('whOnGuestChk').checked,
+            }),
+        });
+        if (res.ok) showToast('Webhook alerts saved!');
+        else showToast('Failed to save webhooks');
+    };
+
+    $('testWebhookBtn').onclick = async () => {
+        const res = await fetch('/api/webhooks/test', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: '{}',
+        });
+        if (res.ok) showToast('Test alert sent!');
+        else showToast('Failed to send test alert');
+    };
 
     // --- Streaming Upload Queue + Compression + Encryption + Duplicate Detector ---
     const dropzone = $('dropzone');

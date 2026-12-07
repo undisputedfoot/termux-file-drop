@@ -28,9 +28,11 @@ from storage import (
     clean_rel_path,
     join_rel,
     format_size,
+    search_content,
 )
 from auth import AccessManager
-from workspace import WorkspaceFeatures
+from workspace import WorkspaceFeatures, WebhookManager
+from webauthn import WebAuthnManager
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -59,8 +61,10 @@ STORAGE = (
     if (SUPABASE_URL and SUPABASE_KEY)
     else LocalStorage(SHARED_DIR, is_cloud=IS_CLOUD)
 )
-AUTH = AccessManager(STORAGE, access_pin=ACCESS_PIN, allow_guest_spaces=ALLOW_GUEST_SPACES)
+WEBAUTHN = WebAuthnManager(STORAGE)
+AUTH = AccessManager(STORAGE, access_pin=ACCESS_PIN, allow_guest_spaces=ALLOW_GUEST_SPACES, webauthn=WEBAUTHN)
 FEATURES = WorkspaceFeatures(STORAGE)
+WEBHOOKS = WebhookManager(STORAGE)
 
 tunnel_process = None
 
@@ -190,6 +194,23 @@ class FileShareHandler(BaseHTTPRequestHandler):
             return full_path[len(prefix) + 1:]
         return full_path
 
+    def _request_rp_origin(self):
+        host_hdr = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "localhost").split(",")[0].strip()
+        rp_id = host_hdr.split(":")[0]
+        origin_hdr = (self.headers.get("Origin") or "").strip()
+        if origin_hdr:
+            return rp_id, origin_hdr
+        proto = (self.headers.get("X-Forwarded-Proto") or ("https" if IS_CLOUD else "http")).split(",")[0].strip()
+        return rp_id, f"{proto}://{host_hdr}"
+
+    def _snapshot_before_overwrite(self, ctx, view, target):
+        m_scope, m_path = self._meta_scope_for(ctx, view, target)
+        scope_pref = f"_guests/{m_scope[len('guest_'):]}" if m_scope.startswith("guest_") else ""
+        try:
+            FEATURES.snapshot_existing(m_scope, scope_pref, target, m_path)
+        except Exception:
+            pass
+
     def _require_auth(self, parsed):
         qs = urllib.parse.parse_qs(parsed.query)
         ctx = AUTH.resolve_context(self.headers, qs)
@@ -199,6 +220,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
                     "error": "Authentication required",
                     "pin_required": bool(ACCESS_PIN),
                     "allow_guest_spaces": ALLOW_GUEST_SPACES,
+                    "has_passkeys": WEBAUTHN.has_passkeys(),
                     "share_password_required": AUTH.is_share_password_locked(self.headers, qs),
                 },
                 401,
@@ -323,9 +345,11 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 FEATURES.increment_download(meta_scope, meta_path, actor=actor)
             if ctx["role"] == "share" and ctx.get("share_info"):
                 _, burn_path = AUTH.record_share_download(ctx["share_info"]["token"])
+                WEBHOOKS.notify("download", f"⬇️ Share link downloaded: {meta_path}")
                 if burn_path:
                     STORAGE.delete_item(burn_path)
                     FEATURES.events.publish("owner", "files_updated", {"action": "burned", "path": burn_path})
+                    WEBHOOKS.notify("download", f"💣 Burn-After-Reading deleted: {burn_path}")
 
     def _stream_zip_pairs(self, file_pairs, zip_filename="termux-drop-files.zip"):
         if not file_pairs:
@@ -424,6 +448,9 @@ class FileShareHandler(BaseHTTPRequestHandler):
         if path == "/p2p.js":
             self.send_static("p2p.js", "application/javascript; charset=utf-8")
             return
+        if path == "/extras.js":
+            self.send_static("extras.js", "application/javascript; charset=utf-8")
+            return
         if path == "/manifest.webmanifest":
             self.send_static("manifest.webmanifest", "application/manifest+json; charset=utf-8")
             return
@@ -441,6 +468,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
                     "authorized": False,
                     "pin_required": bool(ACCESS_PIN),
                     "allow_guest_spaces": ALLOW_GUEST_SPACES,
+                    "has_passkeys": WEBAUTHN.has_passkeys(),
                     "share_password_required": AUTH.is_share_password_locked(self.headers, qs),
                     "storage": self._get_workspace_storage_stats(None),
                 })
@@ -452,6 +480,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 "space_name": ctx["space_name"],
                 "pin_required": bool(ACCESS_PIN),
                 "allow_guest_spaces": ALLOW_GUEST_SPACES,
+                "has_passkeys": WEBAUTHN.has_passkeys(),
                 "share_info": ctx["share_info"],
                 "storage": self._get_workspace_storage_stats(ctx),
             })
@@ -560,6 +589,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
         if path == "/api/search":
             view = qs.get("view", ["files"])[0]
             q = qs.get("q", [""])[0].strip()
+            include_content = qs.get("content", ["0"])[0] == "1"
             if view == "guests" and ctx["role"] != "owner":
                 self.send_json({"error": "Owner permission required"}, 403)
                 return
@@ -570,7 +600,14 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 base_prefix = self._scope_prefix_for(ctx, view)
                 include_res = (ctx["role"] in ("guest", "share")) or (view == "guests")
                 raw_matches = STORAGE.search_items(base_prefix, q, include_reserved=include_res)
-                items = self._enrich_items(ctx, view, raw_matches)
+                by_path = {m["path"]: m for m in raw_matches}
+                if include_content:
+                    for cm in search_content(STORAGE, base_prefix, q, include_reserved=include_res):
+                        if cm["path"] in by_path:
+                            by_path[cm["path"]]["snippet"] = cm["snippet"]
+                        else:
+                            by_path[cm["path"]] = cm
+                items = self._enrich_items(ctx, view, list(by_path.values()))
                 self.send_json({"files": items, "query": q})
             except Exception as err:
                 self.send_json({"error": str(err)}, 500)
@@ -645,6 +682,57 @@ class FileShareHandler(BaseHTTPRequestHandler):
             self.send_json({"breakdown": breakdown, "activity": activity})
             return
 
+        if path == "/api/versions":
+            view = qs.get("view", ["files"])[0]
+            raw_rel = qs.get("path", [""])[0]
+            try:
+                target = self._resolve_target(ctx, raw_rel, view=view, allow_empty=False)
+                m_scope, m_path = self._meta_scope_for(ctx, view, target)
+                self.send_json({"versions": FEATURES.list_versions(m_scope, m_path)})
+            except (ValueError, PermissionError) as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
+        if path == "/api/versions/download":
+            view = qs.get("view", ["files"])[0]
+            raw_rel = qs.get("path", [""])[0]
+            ver_id = qs.get("id", [""])[0]
+            try:
+                target = self._resolve_target(ctx, raw_rel, view=view, allow_empty=False)
+                m_scope, m_path = self._meta_scope_for(ctx, view, target)
+                ver = FEATURES.get_version(m_scope, m_path, ver_id)
+                if not ver:
+                    self.send_error(404, "Version not found")
+                    return
+                info = STORAGE.open_download(ver["version_path"])
+                if not info:
+                    self.send_error(404, "Version file missing")
+                    return
+                fname = os.path.basename(m_path).replace('"', "")
+                with info["stream"]:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", f'attachment; filename="v_{ver_id}_{fname}"')
+                    if info["size"] is not None:
+                        self.send_header("Content-Length", str(info["size"]))
+                    self.end_headers()
+                    shutil.copyfileobj(info["stream"], self.wfile, 65536)
+            except Exception as err:
+                self.send_error(400, str(err))
+            return
+
+        if path == "/api/webhooks":
+            if not self._require_owner(ctx):
+                return
+            self.send_json({"config": WEBHOOKS.get_config()})
+            return
+
+        if path == "/api/webauthn/passkeys":
+            if not self._require_owner(ctx):
+                return
+            self.send_json({"passkeys": WEBAUTHN.list_passkeys()})
+            return
+
         self.send_error(404, "Not Found")
 
     def do_PUT(self):
@@ -666,11 +754,13 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 raise ValueError("Content-Length header required")
             if not self._check_guest_quota(ctx, content_length):
                 return
+            self._snapshot_before_overwrite(ctx, view, target)
             STORAGE.save_stream(target, self.rfile, content_length)
             rel_saved = self._strip_scope(ctx, target, view=view)
             m_scope, m_path = self._meta_scope_for(ctx, view, target)
             FEATURES.log_activity(m_scope, ctx["space_name"], "uploaded", m_path)
             FEATURES.events.publish(m_scope, "files_updated", {"action": "upload", "path": m_path})
+            WEBHOOKS.notify("upload", f"⬆️ {ctx['space_name']} uploaded: {m_path} ({format_size(content_length)})")
             self.send_json({"status": "ok", "saved": rel_saved})
         except (ValueError, PermissionError) as err:
             self.send_json({"error": str(err)}, 400)
@@ -700,10 +790,32 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(err)}, 400)
             return
 
+        if path == "/api/webauthn/login-options":
+            if not WEBAUTHN.has_passkeys():
+                self.send_json({"error": "No passkeys registered"}, 404)
+                return
+            rp_id, _ = self._request_rp_origin()
+            self.send_json(WEBAUTHN.begin_login(rp_id))
+            return
+
+        if path == "/api/webauthn/login-verify":
+            try:
+                body = self.read_json_body()
+                rp_id, origin = self._request_rp_origin()
+                token = WEBAUTHN.finish_login(rp_id, origin, body)
+                self.send_json({"status": "ok", "token": token})
+            except PermissionError as err:
+                self.send_json({"error": str(err)}, 403)
+            except Exception as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
         if path == "/api/guest/auth":
             try:
                 body = self.read_json_body()
                 res = AUTH.open_or_create_guest_space(body.get("space", ""), body.get("pin", ""))
+                if res.get("created"):
+                    WEBHOOKS.notify("guest", f"👥 New Guest Space created: {res['space']}")
                 self.send_json({"status": "ok", **res})
             except PermissionError as err:
                 self.send_json({"error": str(err)}, 403)
@@ -736,6 +848,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 target = self._resolve_target(ctx, raw_path, view=view, allow_empty=False)
                 if not self._check_guest_quota(ctx, size):
                     return
+                self._snapshot_before_overwrite(ctx, view, target)
                 signed = STORAGE.create_signed_upload_url(target)
                 if not signed:
                     self.send_json({"direct": False})
@@ -760,6 +873,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 m_scope, m_path = self._meta_scope_for(ctx, view, target)
                 FEATURES.log_activity(m_scope, ctx["space_name"], "uploaded", m_path)
                 FEATURES.events.publish(m_scope, "files_updated", {"action": "upload", "path": m_path})
+                WEBHOOKS.notify("upload", f"⬆️ {ctx['space_name']} uploaded: {m_path}")
                 self.send_json({"status": "ok"})
             except Exception as err:
                 self.send_json({"error": str(err)}, 400)
@@ -794,6 +908,7 @@ class FileShareHandler(BaseHTTPRequestHandler):
                                 if fn:
                                     rel_file = join_rel(rel_dir, fn)
                                     target = self._resolve_target(ctx, rel_file, view=view, allow_empty=False)
+                                    self._snapshot_before_overwrite(ctx, view, target)
                                     STORAGE.save_bytes(target, file_data)
                                     saved.append(self._strip_scope(ctx, target, view=view))
                 if saved:
@@ -830,6 +945,36 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(err)}, 400)
             except PermissionError as err:
                 self.send_json({"error": str(err)}, 403)
+            return
+
+        if path == "/api/room/party":
+            try:
+                body = self.read_json_body()
+                sub_key = "owner" if ctx["role"] == "share" else ctx["space_key"]
+                FEATURES.events.publish(sub_key, "party_sync", {
+                    "path": body.get("path", ""),
+                    "action": body.get("action", "play"),
+                    "time": float(body.get("time", 0) or 0),
+                    "sender": body.get("sender", ""),
+                })
+                self.send_json({"status": "ok"})
+            except Exception as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
+        if path == "/api/room/draw":
+            try:
+                body = self.read_json_body()
+                sub_key = "owner" if ctx["role"] == "share" else ctx["space_key"]
+                FEATURES.events.publish(sub_key, "draw_stroke", {
+                    "room": body.get("room", "whiteboard"),
+                    "strokes": body.get("strokes", []),
+                    "clear": bool(body.get("clear", False)),
+                    "sender": body.get("sender", ""),
+                })
+                self.send_json({"status": "ok"})
+            except Exception as err:
+                self.send_json({"error": str(err)}, 400)
             return
 
         if not self._require_writable(ctx):
@@ -938,6 +1083,61 @@ class FileShareHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(err)}, 400)
             return
 
+        if path == "/api/versions/restore":
+            try:
+                body = self.read_json_body()
+                view = body.get("view", "files")
+                raw_rel = body.get("path", "")
+                ver_id = body.get("id", "")
+                target = self._resolve_target(ctx, raw_rel, view=view, allow_empty=False)
+                m_scope, m_path = self._meta_scope_for(ctx, view, target)
+                scope_pref = f"_guests/{m_scope[len('guest_'):]}" if m_scope.startswith("guest_") else ""
+                ver = FEATURES.restore_version(m_scope, scope_pref, target, m_path, ver_id)
+                if not ver:
+                    self.send_json({"error": "Version not found"}, 404)
+                else:
+                    FEATURES.log_activity(m_scope, ctx["space_name"], "restored version of", m_path)
+                    self.send_json({"status": "ok", "version": ver})
+            except Exception as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
+        if path == "/api/webhooks":
+            if not self._require_owner(ctx):
+                return
+            try:
+                cfg = WEBHOOKS.save_config(self.read_json_body())
+                self.send_json({"status": "ok", "config": cfg})
+            except Exception as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
+        if path == "/api/webhooks/test":
+            if not self._require_owner(ctx):
+                return
+            WEBHOOKS.notify("test", "🔔 Termux Drop webhook test alert!", force=True)
+            self.send_json({"status": "ok"})
+            return
+
+        if path == "/api/webauthn/register-options":
+            if not self._require_owner(ctx):
+                return
+            rp_id, _ = self._request_rp_origin()
+            self.send_json(WEBAUTHN.begin_register(rp_id))
+            return
+
+        if path == "/api/webauthn/register-verify":
+            if not self._require_owner(ctx):
+                return
+            try:
+                body = self.read_json_body()
+                rp_id, origin = self._request_rp_origin()
+                pk = WEBAUTHN.finish_register(rp_id, origin, body)
+                self.send_json({"status": "ok", "passkey": pk})
+            except Exception as err:
+                self.send_json({"error": str(err)}, 400)
+            return
+
         if path == "/api/shares":
             if not self._require_owner(ctx):
                 return
@@ -966,6 +1166,16 @@ class FileShareHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         ctx, qs = self._require_auth(parsed)
         if ctx is None:
+            return
+
+        if parsed.path.startswith("/api/webauthn/passkeys/"):
+            if not self._require_owner(ctx):
+                return
+            cred_id = urllib.parse.unquote(parsed.path[len("/api/webauthn/passkeys/"):])
+            if WEBAUTHN.delete_passkey(cred_id):
+                self.send_json({"status": "deleted"})
+            else:
+                self.send_json({"error": "Passkey not found"}, 404)
             return
 
         if parsed.path.startswith("/api/shares/"):
